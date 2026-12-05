@@ -1,0 +1,157 @@
+name: carry
+
+# Renovate opens the ticket (the tracker line in build.env); this workflow does the carry on that
+# PR: drop patches upstream already merged, rebase the rest onto the new upstream commit, regenerate
+# the numbered series, move the UPSTREAM_* pins, and let the lightest Copilot model rewrite the PR
+# description. Conflicts stop the carry with a report instead of a broken PR. Idempotent: a re-run
+# on an already-carried branch exits early.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+  models: read
+
+concurrency:
+  group: carry-${{ github.event.pull_request.head.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_REPO: Niko1221/Strata
+  TRACKER_KEY: LATEST_RELEASE_SEEN
+  TAGGED: "1"        # the tracker holds a tag name; resolve it to a commit
+  BUMP_RELEASE: "1"  # the carry also moves UPSTREAM_RELEASE
+  MODEL_CANDIDATES: "anthropic/claude-haiku-5.5 anthropic/claude-haiku-4.5 openai/gpt-4.1-mini openai/gpt-4o-mini"
+
+jobs:
+  carry:
+    if: github.actor == 'renovate[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 0
+
+      - name: Scope
+        id: scope
+        run: |
+          set -eu
+          new=$(sed -n "s/^${TRACKER_KEY}=//p" build.env)
+          old=$(git show origin/main:build.env | sed -n "s/^${TRACKER_KEY}=//p")
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          echo "old=$old" >> "$GITHUB_OUTPUT"
+          echo "oldsha=$(git show origin/main:build.env | sed -n 's/^UPSTREAM_SHA=//p')" >> "$GITHUB_OUTPUT"
+          if [ -z "$new" ] || [ "$new" = "$old" ]; then
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Rebase the patches
+        if: steps.scope.outputs.skip != '1'
+        id: rebase
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          if [ -n "$TAGGED" ]; then
+            ref=$(gh api "repos/${UPSTREAM_REPO}/git/refs/tags/${{ steps.scope.outputs.new }}" --jq .object.sha)
+            if [ "$(gh api "repos/${UPSTREAM_REPO}/git/refs/tags/${{ steps.scope.outputs.new }}" --jq .object.type)" = tag ]; then
+              ref=$(gh api "repos/${UPSTREAM_REPO}/git/tags/$ref" --jq .object.sha)
+            fi
+          else
+            ref="${{ steps.scope.outputs.new }}"
+          fi
+          echo "sha=$ref" >> "$GITHUB_OUTPUT"
+          if [ "$(sed -n 's/^UPSTREAM_SHA=//p' build.env)" = "$ref" ]; then
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git clone --quiet --filter=blob:none "https://github.com/${UPSTREAM_REPO}" up
+          git -C up checkout -q "$ref"
+          base=$(git -C up rev-parse HEAD)
+          git -C up config user.name "github-actions[bot]"
+          git -C up config user.email "github-actions[bot]@users.noreply.github.com"
+          : > verdict.txt
+          conflict=0
+          for p in patches/*.patch; do
+            n=$(basename "$p")
+            if git -C up apply --reverse --check "$GITHUB_WORKSPACE/$p" 2>/dev/null; then
+              echo "dropped: $n (already upstream)" >> verdict.txt
+            elif git -C up am -q "$GITHUB_WORKSPACE/$p"; then
+              echo "carried: $n" >> verdict.txt
+            else
+              git -C up am --abort
+              echo "CONFLICT: $n" >> verdict.txt
+              conflict=1
+            fi
+          done
+          git -C up log --oneline "${{ steps.scope.outputs.oldsha }}..$ref" > upstream-log.txt || true
+          if [ "$conflict" = 1 ]; then
+            echo "conflict=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          rm -f patches/*.patch
+          git -C up format-patch "$base..HEAD" -o "$GITHUB_WORKSPACE/patches"
+          sed -i "s/^UPSTREAM_SHA=.*/UPSTREAM_SHA=$ref/" build.env
+          if [ -n "$BUMP_RELEASE" ]; then
+            sed -i "s/^UPSTREAM_RELEASE=.*/UPSTREAM_RELEASE=${{ steps.scope.outputs.new }}/" build.env
+          fi
+
+      - name: Write the carry summary
+        if: steps.scope.outputs.skip != '1' && steps.rebase.outputs.skip != '1'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          {
+            echo "${TRACKER_KEY}: ${{ steps.scope.outputs.old }} -> ${{ steps.scope.outputs.new }}"
+            echo "upstream commit: ${{ steps.scope.outputs.oldsha }} -> ${{ steps.rebase.outputs.sha }}"
+            echo; cat verdict.txt; echo
+            echo "upstream commits in the carry range:"; cat upstream-log.txt
+          } > context.txt
+          for m in $MODEL_CANDIDATES; do
+            body=$(jq -n --arg c "$(cat context.txt)" '{
+              messages: [
+                { role: "system", content: "You write the carry section of a pull request body. Terse markdown, at most six lines, no preamble: what was carried, which patches were dropped as already upstream, which were carried, and - on conflict - which upstream commits collide with which patch." },
+                { role: "user", content: $c }
+              ], max_tokens: 700
+            }')
+            if out=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" \
+                  -d "$body" "https://models.github.ai/inference/chat/completions") \
+               && summary=$(echo "$out" | jq -r '.choices[0].message.content // empty') && [ -n "$summary" ]; then
+              echo "model: $m" >> "$GITHUB_STEP_SUMMARY"
+              break
+            fi
+          done
+          [ -n "${summary:-}" ] || summary="$(cat context.txt)"
+          printf '%s\n' "$summary" > carry.md
+
+      - name: Commit the carry
+        if: steps.scope.outputs.skip != '1' && steps.rebase.outputs.skip != '1' && steps.rebase.outputs.conflict != '1'
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add patches build.env
+          git commit -q -m "carry: rebase the patch set onto ${{ steps.scope.outputs.new }}"
+          git push origin "HEAD:${{ github.event.pull_request.head.ref }}"
+
+      - name: Update the PR description
+        if: steps.scope.outputs.skip != '1' && steps.rebase.outputs.skip != '1' && steps.rebase.outputs.conflict != '1'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          gh pr view "${{ github.event.pull_request.number }}" --json body --jq .body > old-body.md
+          { cat carry.md; printf '\n---\n\n'; cat old-body.md; } > new-body.md
+          gh pr edit "${{ github.event.pull_request.number }}" --body-file new-body.md
+
+      - name: Report conflicts
+        if: steps.rebase.outputs.conflict == '1'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          { printf '**The carry did not apply cleanly.**\n\n'; cat carry.md; } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md
+          exit 1
