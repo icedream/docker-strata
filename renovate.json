@@ -1,0 +1,35 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "schedule": ["weekly"],
+  "prBodyNotes": [
+    "The ROCm base bump fails the image's own hipBLASLt check until EXPECTED_HIPBLASLT in build.env is set to the version the new base ships; the check exists so the bump cannot silently change the math library.",
+    "The upstream release tracker PR is a carry ticket: the patch set must be re-ported onto the new release and UPSTREAM_RELEASE and UPSTREAM_SHA updated by hand before this repo builds it (see README, Rolling to a new upstream release)."
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Newest Strata release, tracked into LATEST_RELEASE_SEEN as a carry ticket",
+      "managerFilePatterns": ["/^build\\.env$/"],
+      "matchStrings": [
+        "LATEST_RELEASE_SEEN=(?<currentValue>v\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "Niko1221/Strata",
+      "datasourceTemplate": "github-tags",
+      "versioningTemplate": "loose",
+      "extractVersionTemplate": "^v(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "ROCm base image, tag and digest bumped together",
+      "managerFilePatterns": ["/^build\\.env$/"],
+      "matchStrings": [
+        "ROCM_IMAGE=docker\\.io/rocm/dev-ubuntu-24\\.04:(?<currentValue>\\d+\\.\\d+\\.\\d+)-full@(?<currentDigest>sha256:[0-9a-f]{64})"
+      ],
+      "depNameTemplate": "rocm/dev-ubuntu-24.04",
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "semver-coerced",
+      "extractVersionTemplate": "^(?<version>\\d+\\.\\d+\\.\\d+)-full$"
+    }
+  ]
+}
