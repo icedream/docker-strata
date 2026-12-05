@@ -100,7 +100,7 @@ jobs:
       - uses: docker/build-push-action@v7.4.0
         with:
           context: work/strata
-          file: work/strata/${{ steps.dockerfile.outputs.path }}
+          file: ${{ steps.args.outputs.dockerfile }}
           push: ${{ inputs.push != false }}
           tags: ${{ steps.args.outputs.tags }}
           build-args: ${{ steps.args.outputs.args }}
