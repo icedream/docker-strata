@@ -24,11 +24,12 @@ env:
   TRACKER_KEY: LATEST_RELEASE_SEEN
   TAGGED: "1"        # the tracker holds a tag name; resolve it to a commit
   BUMP_RELEASE: "1"  # the carry also moves UPSTREAM_RELEASE
+  BOT_ACTORS: "skplx-renovate[bot] renovate[bot]"
   MODEL_CANDIDATES: "anthropic/claude-haiku-5.5 anthropic/claude-haiku-4.5 openai/gpt-4.1-mini openai/gpt-4o-mini"
 
 jobs:
   carry:
-    if: github.actor == 'renovate[bot]'
+    if: startsWith(github.head_ref, 'renovate/')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -46,6 +47,7 @@ jobs:
           echo "new=$new" >> "$GITHUB_OUTPUT"
           echo "old=$old" >> "$GITHUB_OUTPUT"
           echo "oldsha=$(git show origin/main:build.env | sed -n 's/^UPSTREAM_SHA=//p')" >> "$GITHUB_OUTPUT"
+          case " $BOT_ACTORS " in *" $GITHUB_ACTOR "*) ;; *) echo "skip=1" >> "$GITHUB_OUTPUT"; exit 0 ;; esac
           if [ -z "$new" ] || [ "$new" = "$old" ]; then
             echo "skip=1" >> "$GITHUB_OUTPUT"
           fi
