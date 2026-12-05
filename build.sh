@@ -10,7 +10,8 @@ set -eu
 cd "$(dirname "$0")"
 . ./build.env
 
-VARIANT=${1:?variant required}
+MODE=${1:?mode required: patch-count | dockerfile | args | build}
+VARIANT=${2:?variant required}
 case "$VARIANT" in
   plain)        PATCHES=1; INKLING=1; DOCKERFILE=Dockerfile.hip; SUFFIX=-hip-gfx1100 ;;
   q4lite)       PATCHES=2; INKLING=0; DOCKERFILE=Dockerfile.hip; SUFFIX=-q4lite-hip-gfx1100 ;;
@@ -18,12 +19,12 @@ case "$VARIANT" in
   *) echo "unknown variant '$VARIANT' (plain | q4lite | q4lite-guard)" >&2; exit 2 ;;
 esac
 
-case "$1" in
+case "$MODE" in
   patch-count) echo "$PATCHES" ;;
   dockerfile)  echo "$DOCKERFILE" ;;
   args)
-    VERSION=${2:?version required}
-    REVISION=${3:?revision required}
+    VERSION=${3-}
+    REVISION=${4-}
     cat <<EOF
 ROCM_IMAGE=$ROCM_IMAGE
 HIP_ARCHITECTURES=$HIP_ARCHITECTURES
@@ -35,8 +36,8 @@ IMAGE_REVISION=$REVISION
 EOF
     ;;
   build)
-    VERSION=${2:?version required}
-    shift 2
+    VERSION=${3:?version required}
+    shift 3
     WORK=$(mktemp -d)
     trap 'rm -rf "$WORK"' EXIT
     git clone --quiet --filter=blob:none "$UPSTREAM_REPO" "$WORK/strata"
@@ -45,7 +46,7 @@ EOF
       git -C "$WORK/strata" checkout -q FETCH_HEAD
     }
     for p in $(ls patches/*.patch | head -n "$PATCHES"); do
-      git -C "$WORK/strata" am -q "$OLDPWD/$p"
+      git -C "$WORK/strata" am -q "$PWD/$p"
     done
     REVISION=$(git -C "$WORK/strata" rev-parse HEAD)
     # shellcheck disable=SC2046
