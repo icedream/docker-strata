@@ -1,11 +1,6 @@
 #!/bin/sh
 # Build the site's Strata images from the numbered patches in patches/.
-#
-# Modes:
-#   build.sh patch-count <variant>
-#   build.sh dockerfile  <variant>            print the Dockerfile path for the variant
-#   build.sh args <variant> <version> <revision>   print docker build-args, one KEY=VAL per line
-#   build.sh build <variant> <version> [--push]    local build (clones upstream, applies patches)
+# Modes: patch-count <variant> | dockerfile <variant> | args <variant> <version> <revision> | build <variant> <version> [--push]
 set -eu
 cd "$(dirname "$0")"
 . ./build.env
