@@ -4,7 +4,7 @@
     "config:recommended"
   ],
   "schedule": [
-    "weekly"
+    "on sunday"
   ],
   "prBodyNotes": [
     "The ROCm bump fails the image's hipBLASLt check until EXPECTED_HIPBLASLT matches the new base.",
