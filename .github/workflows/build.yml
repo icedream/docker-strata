@@ -43,7 +43,7 @@ jobs:
         id: pins
         run: |
           . ./build.env
-          echo "upstream-repo=$UPSTREAM_REPO" >> "$GITHUB_OUTPUT"
+          echo "upstream-repo=${UPSTREAM_REPO#*github.com/}" >> "$GITHUB_OUTPUT"
           echo "upstream-sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
           echo "registry=$REGISTRY" >> "$GITHUB_OUTPUT"
           echo "release=${UPSTREAM_RELEASE#v}" >> "$GITHUB_OUTPUT"
