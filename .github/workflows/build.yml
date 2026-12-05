@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Image version (default: <release>-gha.<run number>)"
+        description: "Image version (default: next <release>-icedream.N for this variant)"
         required: false
       push:
         description: "Push to the registry"
@@ -51,9 +51,18 @@ jobs:
       - name: Version
         id: version
         run: |
+          set -eu
           v="${{ inputs.version }}"
           if [ -z "$v" ]; then
-            v="${{ format('{0}-gha.{1}', steps.pins.outputs.release, github.run_number) }}"
+            suffix=$( ./build.sh suffix "${{ matrix.variant }}" )
+            repo=$( sed -n 's/^REGISTRY=//p' build.env )
+            host=${repo%%/*}; path=${repo#*/}
+            tok=$(curl -sS "https://$host/token?scope=repository:$path:pull" | jq -r .token)
+            max=$(curl -sS -H "Authorization: Bearer $tok" "https://$host/v2/$path/tags/list" \
+                  | jq -r '.tags[]?' \
+                  | sed -n "s/^${{ steps.pins.outputs.release }}-icedream\.\([0-9]\+\)${suffix}\$/\1/p" \
+                  | sort -n | tail -1)
+            v="${{ steps.pins.outputs.release }}-icedream.$(( ${max:-0} + 1 ))"
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
