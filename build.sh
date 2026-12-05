@@ -4,6 +4,7 @@
 set -eu
 cd "$(dirname "$0")"
 . ./build.env
+. ./rocm.env
 
 MODE=${1:?mode required: patch-count | dockerfile | args | build}
 VARIANT=${2:?variant required}

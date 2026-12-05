@@ -22,14 +22,13 @@
       ],
       "depNameTemplate": "Niko1221/Strata",
       "datasourceTemplate": "github-tags",
-      "versioningTemplate": "loose",
-      "extractVersionTemplate": "^v(?<version>.+)$"
+      "versioningTemplate": "loose"
     },
     {
       "customType": "regex",
       "description": "ROCm base image, tag and digest bumped together",
       "managerFilePatterns": [
-        "/^build\\.env$/"
+        "/^rocm\\.env$/"
       ],
       "matchStrings": [
         "ROCM_IMAGE=docker\\.io/rocm/dev-ubuntu-24\\.04:(?<currentValue>\\d+\\.\\d+\\.\\d+)-full@(?<currentDigest>sha256:[0-9a-f]{64})"

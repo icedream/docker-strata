@@ -7,7 +7,8 @@ upstream snapshot. The applied tree is the content of the matching `icedream-*` 
 ## Layout
 
 ```
-build.env     pins: upstream repo + release + commit, ROCm base by digest, build flags
+build.env     pins: upstream repo + release + commit, build flags
+rocm.env      the ROCm base image, digest-pinned, checked against EXPECTED_HIPBLASLT
 build.sh      variant table + local build entry point
 patches/      0001-*.patch ... applied in numeric order onto the pinned upstream commit
 .github/workflows/build.yml   builds every variant on push and on workflow_dispatch
