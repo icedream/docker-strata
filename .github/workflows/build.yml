@@ -68,6 +68,8 @@ jobs:
         run: |
           set -eu
           n=$( ./build.sh patch-count "${{ matrix.variant }}" )
+          git -C work/strata config user.name "github-actions[bot]"
+          git -C work/strata config user.email "github-actions[bot]@users.noreply.github.com"
           for p in $( ls patches/*.patch | head -n "$n" ); do
             git -C work/strata am "$GITHUB_WORKSPACE/$p"
           done
