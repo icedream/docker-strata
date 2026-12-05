@@ -1,0 +1,294 @@
+From 551480201ab01daa968dd3f3df93743ab39a10ba Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Fri, 4 Dec 2026 22:08:25 +0100
+Subject: [PATCH 1/3] build(hip): carry the site's HIP image recipe onto
+ v0.2.27
+
+Dockerfile.hip and docker-entrypoint-serve.sh are ours (upstream ships no container recipe), carried
+unchanged from icedream-0.2.22. The engine HIP virtual memory patch that branch also carried is upstream
+by 0.2.26 (engine/src/core/vmm.cpp references HIP and --vram-elastic is no longer NVIDIA-gated), and
+0.2.26 is the release that adds Qwen4-35B-A3B as strata-q4-lite (engine 0.1.74).
+
+Upstream-PR: none
+---
+ Dockerfile.hip             | 226 +++++++++++++++++++++++++++++++++++++
+ docker-entrypoint-serve.sh |  34 ++++++
+ 2 files changed, 260 insertions(+)
+ create mode 100644 Dockerfile.hip
+ create mode 100755 docker-entrypoint-serve.sh
+
+diff --git a/Dockerfile.hip b/Dockerfile.hip
+new file mode 100644
+index 000000000..6c3f07767
+--- /dev/null
++++ b/Dockerfile.hip
+@@ -0,0 +1,226 @@
++# syntax=docker/dockerfile:1
++#
++# Strata on AMD Radeon: the HIP backend.
++#
++# This is the AMD counterpart of the CUDA `Dockerfile`. Same shape - the engine is
++# compiled during docker build and lives in the image, so the first container start
++# only prepares the model and starts the server - but the backend, the base image and
++# the device access differ. The GPU backend here is HIP (docs/AMD_HIP.md), not CUDA.
++#
++# Card: gfx1100 (RX 7900 XT / XTX) is validated by the maintainers; gfx1201 (RX 9070 /
++# RX 9070 XT / Radeon AI PRO R9700) likewise. gfx1101 (RX 7800 XT) and gfx1200 (RX 9060 XT)
++# are community-validated. cmake/hip_backend.cmake refuses anything else.
++#
++# Build (needs network: llama.cpp is fetched at its pinned commit):
++#   docker build -f Dockerfile.hip -t strata:hip .
++#   docker build -f Dockerfile.hip --build-arg HIP_ARCHITECTURES=gfx1100;gfx1201 -t strata:hip .
++#
++# Run: see the compose setup; the short form is
++#   docker run --rm --device /dev/kfd --device /dev/dri --ulimit memlock=-1 \
++#     -p 8080:8080 -v <Strata-data>:/data -e STRATA_API_KEY=<secret> strata:hip
++#
++# Why the base image is pinned to the host's ROCm: the tuned dense-prefill path uses
++# tools/hip/<arch>-hipblaslt-<version>.txt, and setup applies that table only when BOTH the
++# card architecture and the hipBLASLt version match. ROCm 7.2.4 carries hipBLASLt 1.2.2, so
++# tools/hip/gfx1100-hipblaslt-100202.txt applies. Drift the base tag and the tuned path
++# quietly stops being used - docs/AMD_HIP.md measured 656 -> 1,164 tok/s for the analogous
++# gfx1201 case. The build below fails loudly instead (EXPECTED_HIPBLASLT).
++#
++# The engine's CPU kernels are compiled native to the machine that builds the image
++# (AVX-512 on a Ryzen 7950X), so this image is not portable to other CPUs. The entry point
++# warns when the host CPU lacks AVX2.
++#
++# BUILD_VISION is "none", "cpu" or "gpu". Since 0.2.2 setup.py builds the HIP picture reader itself
++# (build_engine_hip -> build_vision_hip): it compiles tools/vision with
++# -DSTRATA_VISION_HIP=ON -DSTRATA_VISION_HIP_ARCHS=... and installs it as strata-vision-hip,
++# stamping BUILD.json with "vision": "gpu", "vision_gpu": "strata-vision-hip". On 0.1.44.1 that
++# step did not exist and this file built it by hand - see 0.1.44.1+icedream.1.
++
++# ROCM_IMAGE is the whole base reference: one argument names a registry mirror and pins the
++# base by digest (`repo:tag@sha256:...`). The tag still has to match the hipBLASLt table
++# checked below.
++ARG ROCM_IMAGE=rocm/dev-ubuntu-24.04:7.2.4
++FROM ${ROCM_IMAGE}
++
++# Provenance: the fork tag and the commit these bytes were built from, passed at build time.
++ARG IMAGE_VERSION=dev
++ARG IMAGE_REVISION=unknown
++LABEL org.opencontainers.image.title="Strata (HIP, gfx1100)" \
++      org.opencontainers.image.version="${IMAGE_VERSION}" \
++      org.opencontainers.image.revision="${IMAGE_REVISION}" \
++      org.opencontainers.image.source="https://github.com/icedream/strata"
++
++# STRATA_EXECV=1: setup.py replaces itself with the server, so the server is PID 1 and
++# docker stop's SIGTERM reaches it (see setup.start).
++ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 LANG=C.UTF-8 STRATA_EXECV=1
++
++RUN apt-get update && apt-get install -y --no-install-recommends \
++        build-essential ca-certificates curl git libatomic1 libgomp1 \
++        ninja-build pkg-config \
++        python3 python3-pip python3-venv unzip
++# rocm/dev-ubuntu-24.04:<x>-complete/-full already carry hipBLAS, hipBLASLt, their headers and
++# hip-lang's CMake config; the plain tag carries none of them. Only add the -dev packages when
++# something is missing - on 7.14.1-full those package names are not in its repo at all.
++RUN if ! (ls /opt/rocm/lib/libhipblas.so* >/dev/null 2>&1 \
++           && test -f /opt/rocm/include/hipblaslt/hipblaslt-version.h \
++           && test -f /opt/rocm/lib/cmake/hip-lang/hip-lang-config.cmake); then \
++        apt-get install -y --no-install-recommends hipblas-dev hipblaslt-dev; \
++    fi \
++    && rm -rf /var/lib/apt/lists/*
++# rocm/dev-ubuntu-24.04 (the plain tag) is the HIP/LLVM dev image: hipcc, hip-dev (hip-lang's CMake config) and
++# rocm-llvm, but NO BLAS at all. setup.py's rocm_root() needs libhipblas.so in the system ROCm or
++# it silently falls back to AMD's TheRock wheels in .venv - a different hipBLASLt and ~10 GB of
++# downloads. hipblas-dev pulls hipblas 3.2.0 + rocblas 5.2.0, and hipblaslt-dev gives hipBLASLt
++# 1.2.2 (1.2.2.70204), which is what the host's /opt/rocm 7.2.4 carries and what
++# tools/hip/gfx1100-hipblaslt-100202.txt was calibrated for. Verified against the image's own
++# repo; the guard below fails the build if a future base tag drifts it.
++
++WORKDIR /opt/strata
++COPY . .
++
++# No GPU during docker build, so the AMD architecture is a build arg rather than read from
++# the card - the same reasoning as CUDA_ARCHITECTURES in the CUDA Dockerfile.
++ARG HIP_ARCHITECTURES=gfx1100
++ARG BUILD_VISION=none            # none | cpu | gpu
++ARG BUILD_INKLING=0              # 1 also builds strata-inkling (Inkling-2-Mini) from the same build tree
++# The hipBLASLt the shipped tuning table was calibrated for. The build stops if the base
++# image carries a different one, rather than silently losing the tuned prefill path.
++ARG EXPECTED_HIPBLASLT=1.2.2
++
++RUN python3 -m venv .venv \
++    && .venv/bin/pip install --no-cache-dir --upgrade pip \
++    && .venv/bin/pip install --no-cache-dir -r terminal/requirements.txt \
++    && chmod +x setup.sh docker-entrypoint-serve.sh
++# 0.2.20 moved the Python entry points into terminal/: setup.py is what builds the engine here,
++# and serve/server.py is what the container runs, so the package root is that directory.
++ENV PYTHONPATH=/opt/strata/terminal
++
++# Fail loudly, naming the check that failed, on a base image whose hipBLASLt has no shipped
++# tuning table, or whose ROCm lacks the files setup.py needs (it would otherwise fall back to
++# AMD's TheRock wheels in .venv: a different hipBLASLt and a ~10 GB build-time download).
++# hipBLASLt's version encodes into the table name as MAJOR*100000 + MINOR*100 + PATCH, so
++# 1.2.2 is gfx1100-hipblaslt-100202.txt (verified against the shipped list: 1.1.0 -> 100100,
++# 1.2.0 -> 100200, 1.4.1 -> 100401, 1.5.0 -> 100500).
++RUN set -e; \
++    fail() { echo "ERROR: $1" >&2; exit 1; }; \
++    test -x /opt/rocm/bin/hipcc || fail "/opt/rocm/bin/hipcc is missing from the base image"; \
++    ls /opt/rocm/lib/libhipblas.so* >/dev/null || fail "/opt/rocm/lib/libhipblas.so* is missing: install hipblas-dev"; \
++    h=/opt/rocm/include/hipblaslt/hipblaslt-version.h; \
++    test -f "$h" || fail "$h is missing: install hipblaslt-dev"; \
++    maj=$(awk '/define HIPBLASLT_VERSION_MAJOR/ {print $3}' "$h"); \
++    min=$(awk '/define HIPBLASLT_VERSION_MINOR/ {print $3}' "$h"); \
++    pat=$(awk '/define HIPBLASLT_VERSION_PATCH/ {print $3}' "$h"); \
++    code=$(( maj*100000 + min*100 + pat )); \
++    arch=$(echo "${HIP_ARCHITECTURES}" | cut -d';' -f1); \
++    echo "hipBLASLt $maj.$min.$pat (code $code) -> table terminal/tools/hip/${arch}-hipblaslt-${code}.txt"; \
++    test "$maj.$min.$pat" = "${EXPECTED_HIPBLASLT}" || \
++      fail "hipBLASLt is $maj.$min.$pat but this build expects ${EXPECTED_HIPBLASLT} (the version the host's tuned config was measured with); pass --build-arg EXPECTED_HIPBLASLT=$maj.$min.$pat if the new one is intended"; \
++    test -f "terminal/tools/hip/${arch}-hipblaslt-${code}.txt" || \
++      fail "no shipped hipBLASLt tuning table for $arch at $maj.$min.$pat - the tuned dense-prefill path would silently stop applying; pick a ROCM_IMAGE whose hipBLASLt has a table, or add one"
++
++# setup.py picks ROCm itself: a system ROCm with hipcc, libhipblas.so and the HIP development
++# files, else AMD's TheRock wheels installed into .venv. The wheels are a different hipBLASLt
++# and ~10 GB of downloads, so a silent switch here would change the tuned path without saying
++# so - check which one it picks, and stop the build if it is not the system ROCm.
++RUN HIP_ARCHITECTURES="$HIP_ARCHITECTURES" .venv/bin/python - <<'PYEOF'
++import os, setup
++
++archs = [a for a in os.environ.get("HIP_ARCHITECTURES", "gfx1100").replace(",", ";").split(";") if a]
++root, dirs = setup.rocm_root(archs)
++print("ROCm Strata will build against:", root, dirs)
++if str(root) != "/opt/rocm":
++    raise SystemExit(
++        f"ERROR: setup.py chose {root} (AMD's TheRock wheels) over the system ROCm. The base image "
++        "is missing something rocm_root() requires: /opt/rocm/bin/hipcc, /opt/rocm/lib/libhipblas.so*, "
++        "cmake/hip-lang/hip-lang-config.cmake or include/hip/hip_runtime.h.")
++PYEOF
++
++# Compile the engine exactly the way setup.py does on a Linux AMD PC: build_engine_hip owns
++# the cmake argument list (STRATA_ENABLE_HIP, STRATA_PREFILL_MMQ, the rocm-path and
++# rocm-device-lib-path HIP flags, the pinned llama.cpp as STRATA_GGML_DIR) and writes
++# engine/BUILD.json with backend "hip", the architecture list and the source hash - which
++# is what makes the first container start reuse the engine instead of recompiling it.
++# The HIP build links the MMQ/K-quant kernels statically (libstrata_mmq.a,
++# libstrata_prefill.a), so unlike the CUDA path there is no libstrata_kq.so to copy.
++#
++# BUILD_VISION=gpu is the picture reader on the GPU. From 0.2.2 that is setup.py's own path
++# (build_vision_hip, setup.py:4431): it names the program strata-vision-hip, needs
++# STRATA_VISION_HIP_ARCHS, and refuses STRATA_VISION_CUDA next to STRATA_VISION_HIP
++# (tools/vision/CMakeLists.txt:22,28) - the two are different programs now.
++RUN HIP_ARCHITECTURES="$HIP_ARCHITECTURES" BUILD_VISION="$BUILD_VISION" .venv/bin/python - <<'PYEOF'
++import os, setup
++
++archs = [a for a in os.environ.get("HIP_ARCHITECTURES", "gfx1100").replace(",", ";").split(";") if a]
++vision = os.environ.get("BUILD_VISION", "none")
++assert vision in ("none", "cpu", "gpu"), "BUILD_VISION on AMD is none, cpu or gpu"
++
++setup.build_engine_hip({"arch": archs[0], "archs": archs}, setup.get_llama_cpp(), vision=vision)
++PYEOF
++
++# strata-inkling is the second shape engine (Inkling-2-Mini, .strata v1.1, safetensors or GGUF).
++# 0.2.22's engine/CMakeLists.txt adds it whenever STRATA_ENABLE_HIP is on (STRATA_BUILD_INKLING
++# defaults ON), so the target is already configured in the build tree the step above created and
++# compiles with the same ROCm flags. CMake here is the venv one setup.py installed, not on PATH.
++# BUILD_INKLING=0 keeps the image at the qwen engine only.
++RUN if [ "$BUILD_INKLING" = "1" ]; then set -e; \
++        /opt/strata/.venv/bin/cmake --build terminal/build-hip --target strata-inkling -j"$(( $(nproc) / 2 ))"; \
++        built=$(find terminal/build-hip -maxdepth 3 -type f -name strata-inkling -perm -u+x | head -1); \
++        test -n "$built" || { echo "ERROR: BUILD_INKLING=1 but the build produced no strata-inkling binary" >&2; exit 1; }; \
++        cp -a "$built" terminal/engine/; \
++        echo "built strata-inkling from $built"; \
++    fi
++
++# the encoder that has to be there depends on BUILD_VISION; a silent CPU fallback is what bit the
++# 0.1.44.1 image, where .env said cpu and the Dockerfile built gpu (or the other way round). The
++# member config starts engine/strata-vision-hip for its --vision block, so a build that names gpu
++# and carries no reader has to fail here, not at the first picture.
++#
++# setup.py resolves its own directory as the root, so on 0.2.20 the binaries land in terminal/engine.
++# The configs name /opt/strata/engine, so copy them out of there and drop the cmake trees.
++RUN set -e; \
++    test -f terminal/engine/BUILD.json || { echo "ERROR: no stamp at terminal/engine/BUILD.json: the build produced no engine" >&2; exit 1; }; \
++    cp -a terminal/engine/. engine/; \
++    test -x engine/strata || { echo "ERROR: no engine binary at engine/strata" >&2; exit 1; }; \
++    if [ "$BUILD_VISION" = "gpu" ]; then \
++        test -x engine/strata-vision-hip || { echo "ERROR: BUILD_VISION=gpu but engine/strata-vision-hip is missing" >&2; exit 1; }; \
++    elif [ "$BUILD_VISION" = "cpu" ]; then \
++        test -x engine/strata-vision || { echo "ERROR: BUILD_VISION=cpu but engine/strata-vision is missing" >&2; exit 1; }; \
++    fi; \
++    if [ "$BUILD_INKLING" = "1" ]; then \
++        test -x engine/strata-inkling || { echo "ERROR: BUILD_INKLING=1 but engine/strata-inkling is missing" >&2; exit 1; }; \
++    fi; \
++    ls -l engine | head -30; \
++    cat engine/BUILD.json
++
++# the cmake trees are build-time only; the binaries already sit in engine/
++RUN rm -rf terminal/build-hip terminal/build-vision terminal/build-vision-hip terminal/build
++
++# 0.2.20 moved the shipped data/ under terminal/. The member configs name
++# --expert-profile /opt/strata/data/expert-profile.bin, so keep that path for them.
++RUN ln -sfn /opt/strata/terminal/data /opt/strata/data && test -f /opt/strata/data/expert-profile.bin
++
++# Run as the host user (compose passes user: ${UID}:${GID}) so the bind-mounted model tree
++# is writable and the container is not root. /opt/strata is written to at start (the config
++# symlink the entry point makes, and the engine log), so it is chowned to that user; the
++# named volume at /opt/strata/logs inherits this ownership on first use.
++ARG STRATA_UID=1003
++ARG STRATA_GID=100
++RUN groupadd -g "${STRATA_GID}" strata 2>/dev/null || true \
++    && useradd -u "${STRATA_UID}" -g "${STRATA_GID}" -m -d /opt/strata -s /bin/sh strata 2>/dev/null || true \
++    && mkdir -p /opt/strata/logs \
++    && chown -R "${STRATA_UID}:${STRATA_GID}" /opt/strata
++
++VOLUME ["/data", "/opt/strata/logs"]
++EXPOSE 8080
++
++# /health is answered before the API key gate, so it works with or without one. The port
++# only opens after the model loads (the IQ3_S arena alone is ~47 GiB at ~5.7 GiB/s), so the
++# start period is generous: a short one marks a still-loading container unhealthy and a
++# restart policy would kill it mid-load.
++HEALTHCHECK --interval=30s --timeout=5s --start-period=600s --retries=3 \
++  CMD curl -fs "http://127.0.0.1:${PORT:-8080}/health" || exit 1
++
++# Upstream's docker/entrypoint.sh is not used: it plans and tunes a model through `strata launch`
++# and lists CONFIG / HOST as legacy env vars it ignores. This image names one finished config, so
++# it starts terminal/serve/server.py directly (see docker-entrypoint-serve.sh).
++ENTRYPOINT ["./docker-entrypoint-serve.sh"]
+diff --git a/docker-entrypoint-serve.sh b/docker-entrypoint-serve.sh
+new file mode 100755
+index 000000000..51fe19982
+--- /dev/null
++++ b/docker-entrypoint-serve.sh
+@@ -0,0 +1,34 @@
++#!/bin/sh
++# docker-entrypoint-serve.sh - start terminal/serve/server.py straight from a finished engine config.
++#
++# Upstream's docker/entrypoint.sh (0.2.x) plans a model, tunes it and starts it through
++# `strata launch`; it lists CONFIG and HOST as legacy and ignores them (line 68: "$legacy is
++# from the older image and is ignored here"). This container names one finished config instead:
++# the pack, the locally tuned hipBLASLt table, the sampling block and the elastic cache are all
++# in that JSON, so nothing is planned, offered or measured at start.
++#
++# 0.2.20 moved the Python package under terminal/; the image sets PYTHONPATH=/opt/strata/terminal
++# for the `serve` import.
++#
++# Required:  CONFIG=/opt/strata/config/<name>.json
++# Optional:  PORT (8080), HOST (0.0.0.0), STRATA_API_KEY (required below), extra args pass through.
++set -eu
++
++: "${CONFIG:?CONFIG must name the engine config to start}"
++[ -f "$CONFIG" ] || { echo "CONFIG=$CONFIG does not exist in the container." >&2; exit 1; }
++
++PORT="${PORT:-8080}"
++HOST="${HOST:-0.0.0.0}"
++
++# serve takes --api-key from STRATA_API_KEY. 0.2.x made the key optional (the server
++# starts and warns); the port is published on the host here, so an empty key is a mistake, not a
++# choice - refuse it rather than serve the model and its tools to the LAN.
++if [ -z "${STRATA_API_KEY:-}" ]; then
++  echo "STRATA_API_KEY is empty: refusing to publish :$PORT without one." >&2
++  exit 1
++fi
++
++cd "$(dirname "$0")"
++echo "Starting terminal/serve/server.py: config $CONFIG, ${HOST}:${PORT}"
++exec .venv/bin/python terminal/serve/server.py --engine strata --config "$CONFIG" \
++     --host "$HOST" --port "$PORT" "$@"
+-- 
+2.56.1
+

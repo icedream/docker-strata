@@ -1,0 +1,141 @@
+From 7e312fdcdfaf5dd00c127f9213a5ddfe3e9b3c24 Mon Sep 17 00:00:00 2001
+From: icedream <icedream@icedream.tech>
+Date: Sat, 5 Dec 2026 12:06:06 +0100
+Subject: [PATCH 3/3] serve: the #963 tool-loop guard, ported to 0.2.27
+
+An unchanged (assistant tool_call, tool result) pair repeated tool_loop_max_repeats times at the end
+of a request is answered with an explicit no-progress notice instead of running the engine. Opt-in via
+the run config (0 = off, the default). Ported from a00012025:fix/loop-tuning (PR #963, closed
+unmerged) onto the 0.2.27 layout: the module is terminal/serve/server.py and the message routes are
+_openai/_responses/_anthropic; the check sits at the two text routes, which is where an agent loop
+arrives.
+
+Upstream-PR: https://github.com/Niko1221/Strata/pull/963
+---
+ terminal/serve/server.py | 89 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 89 insertions(+)
+
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 1091a016c..4afb66564 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -515,6 +515,78 @@ class ReadyDeadline:
+ PEER_STALL_S = _timeout_env("STRATA_PEER_STALL_S", 120.0)
+ 
+ 
++def tool_loop_max_repeats_from_config(cfg: dict) -> int:
++    v = cfg.get("tool_loop_max_repeats", 0)
++    if isinstance(v, bool) or not isinstance(v, int) or v == 1 or v < 0:
++        raise ValueError(f'"tool_loop_max_repeats" must be 0 or a whole number >= 2, not {v!r}')
++    return v
++
++
++def _canonical_tool_args(args) -> str | None:
++    if not isinstance(args, dict):
++        return None
++    return json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
++
++
++def _actual_tool_output(text) -> str | None:
++    """The tool output that carried information. None for a stream placeholder whose result is
++    still coming: a guard must not count a not-yet-complete turn as a repeat."""
++    if not isinstance(text, str):
++        return None
++    if text.startswith(("Script running with cell ID", "Process running with session ID")):
++        return None
++    lines = text.splitlines(keepends=True)
++    if lines and lines[0].startswith("Chunk ID:"):
++        exit_line = next((line.strip() for line in lines[:6]
++                          if re.fullmatch(r"Process exited with code -?\d+", line.strip())), None)
++        if exit_line is None:
++            return None
++        i = 1
++        while i < len(lines):
++            line = lines[i].strip()
++            if not (line.startswith(("Wall time:", "Original token count:")) or line == exit_line):
++                break
++            i += 1
++        if i < len(lines) and lines[i].strip() in ("Output:", "Final output:"):
++            return exit_line + "\n" + "".join(lines[i + 1:])
++    return text
++
++
++def tool_loop_notice(messages: list[dict], max_repeats: int) -> str | None:
++    """An explicit safety notice when the request would repeat N identical single tool calls with
++    identical results. None when the conversation does not end in that shape (a multi-tool turn, a
++    changed result, or anything else), so ordinary alternation is never touched."""
++    if not max_repeats:
++        return None
++    start = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1) + 1
++    pairs, i = [], len(messages) - 1
++    while i >= start and len(pairs) < max_repeats:
++        if i - 1 < start or messages[i].get("role") != "tool" or messages[i - 1].get("role") != "assistant":
++            break
++        calls = messages[i - 1].get("tool_calls") or []
++        if len(calls) != 1:
++            return None
++        fn = calls[0].get("function") if isinstance(calls[0], dict) else None
++        name = fn.get("name") if isinstance(fn, dict) else None
++        if not isinstance(name, str) or name.rsplit(".", 1)[-1] == "write_stdin":
++            return None
++        args = _canonical_tool_args(fn.get("arguments"))
++        out = _actual_tool_output(messages[i].get("content"))
++        if args is None or out is None:
++            return None
++        pairs.append((name, args, out))
++        i -= 2
++    if len(pairs) < max_repeats:
++        return None
++    tail = pairs[:max_repeats]
++    if len(set(tail)) != 1:
++        return None
++    name = tail[0][0]
++    return (f"Stopped by Strata no-progress guard: {max_repeats} identical {name} tool calls returned no new "
++            "progress. The task is not completed; change approach, ask the user, or set "
++            "tool_loop_max_repeats to 0 to disable this safety stop.")
++
++
+ # ------------------------------------------------------------------------------------------------ engines
+ 
+ 
+@@ -8845,6 +8917,13 @@ def make_handler(svc: Service):
+             messages, tools, kw = openai_to_messages(req)
+             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
+             self._no_local_images(messages)
++            notice = tool_loop_notice(messages, svc.tool_loop_max_repeats)
++            if notice:
++                self._json(200, {"id": "chatcmpl-tool-loop-guard", "object": "chat.completion",
++                                 "created": int(time.time()), "model": req.get("model") or "strata",
++                                 "choices": [{"index": 0, "message": {"role": "assistant", "content": notice},
++                                              "finish_reason": "stop"}],
++                                 "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
+             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
+                 tools = None
+             force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
+@@ -9189,6 +9268,13 @@ def make_handler(svc: Service):
+             req = svc.with_shared(req, "anthropic")
+             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+             self._no_local_images(messages)
++            notice = tool_loop_notice(messages, svc.tool_loop_max_repeats)
++            if notice:
++                self._json(200, {"id": "msg_tool_loop_guard", "type": "message", "role": "assistant",
++                                 "model": req.get("model") or "strata",
++                                 "content": [{"type": "text", "text": notice}],
++                                 "stop_reason": "end_turn",
++                                 "usage": {"input_tokens": 0, "output_tokens": 0}})
+             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
+             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
+                 tools = callable_tools = None
+@@ -10415,6 +10501,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+         if budget:
+             print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
+                   flush=True)
++    svc.tool_loop_max_repeats = tool_loop_max_repeats_from_config(cfg)
++    if svc.tool_loop_max_repeats:
++        print(f"[strata] tool loop guard: stop after {svc.tool_loop_max_repeats} unchanged tool calls", flush=True)
+     recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
+     if recovery is True:
+         recovery = "recover"
+-- 
+2.56.1
+
