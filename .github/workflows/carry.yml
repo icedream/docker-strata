@@ -110,6 +110,8 @@ jobs:
             printf '**Carry:** %s -> %s (`%s` -> `%s`)\n' "${{ steps.scope.outputs.old }}" "${{ steps.scope.outputs.new }}" "$oldshort" "$newshort"
             if [ -n "$dropped" ]; then printf '\n**Dropped, already merged upstream:** %s\n' "$dropped"; fi
             printf '\n**Carried:** %s\n' "$carried"
+            conflicted=$(sed -n 's/^CONFLICT: //p' verdict.txt | paste -sd, -)
+            if [ -n "$conflicted" ]; then printf '\n**Conflict:** %s\n' "$conflicted"; fi
           } > carry.md
 
       - name: Commit the carry
