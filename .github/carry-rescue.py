@@ -215,7 +215,6 @@ def main():
             if norm(open(n).read()) != norm(open(o).read()):
                 os.rename(n, o)
     env = open("build.env").read().splitlines()
-    env = open("build.env").read().splitlines()
     env = [f"UPSTREAM_SHA={new_sha}" if l.startswith("UPSTREAM_SHA=") else l for l in env]
     new_release = os.environ.get("NEW_RELEASE", "")
     if os.environ.get("BUMP_RELEASE") and new_release:
