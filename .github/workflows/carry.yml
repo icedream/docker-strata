@@ -2,9 +2,9 @@ name: carry
 
 # Renovate opens the ticket (the tracker line in build.env); this workflow does the carry on that
 # PR: drop patches upstream already merged, rebase the rest onto the new upstream commit, regenerate
-# the numbered series, move the UPSTREAM_* pins, and let the lightest Copilot model rewrite the PR
-# description. Conflicts stop the carry with a report instead of a broken PR. Idempotent: a re-run
-# on an already-carried branch exits early.
+# the numbered series, move the UPSTREAM_* pins, and prepend a short carry note to the PR body.
+# Conflicts stop the carry with a report instead of a broken PR. Idempotent: a re-run on an
+# already-carried branch exits early.
 
 on:
   pull_request:
@@ -106,8 +106,10 @@ jobs:
           set -eu
           dropped=$(sed -n 's/^dropped: //p' verdict.txt | paste -sd, -)
           carried=$(sed -n 's/^carried: //p' verdict.txt | paste -sd, -)
+          oldshort=$(printf %.9s "${{ steps.scope.outputs.oldsha }}")
+          newshort=$(printf %.9s "${{ steps.rebase.outputs.sha }}")
           {
-            printf '**Carry:** %s -> %s (`%s` -> `%s`)\n' "${{ steps.scope.outputs.old }}" "${{ steps.scope.outputs.new }}" "${{ steps.scope.outputs.oldsha:0:9 }}" "${{ steps.rebase.outputs.sha:0:9 }}"
+            printf '**Carry:** %s -> %s (`%s` -> `%s`)\n' "${{ steps.scope.outputs.old }}" "${{ steps.scope.outputs.new }}" "$oldshort" "$newshort"
             if [ -n "$dropped" ]; then printf '\n**Dropped, already merged upstream:** %s\n' "$dropped"; fi
             printf '\n**Carried:** %s\n' "$carried"
           } > carry.md
