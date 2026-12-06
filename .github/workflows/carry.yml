@@ -92,8 +92,25 @@ jobs:
             echo "conflict=1" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          rm -f patches/*.patch
-          git -C up format-patch "$base..HEAD" -o "$GITHUB_WORKSPACE/patches"
+          # Keep the patch files themselves when only their position moved: a regenerated
+          # patch is noise-identical to its original if it differs nowhere but the base
+          # hashes (the From <sha> and index lines). Content that genuinely changed is
+          # written back under the original file name.
+          tmp=$(mktemp -d)
+          git -C up format-patch "$base..HEAD" -o "$tmp"
+          norm() { sed -E 's/\[PATCH( [0-9]+\/[0-9]+)?\]/[PATCH]/' "$1" | grep -vE '^(From [0-9a-f]{7,} |index )'; }
+          mapfile -t new < <(ls "$tmp"/*.patch)
+          mapfile -t old < <(ls patches/*.patch)
+          if [ "${#new[@]}" != "${#old[@]}" ]; then
+            rm -f patches/*.patch
+            for f in "${new[@]}"; do mv "$f" patches/"$(basename "$f")"; done
+          else
+            for i in "${!new[@]}"; do
+              if ! diff -q <(norm "${new[$i]}") <(norm "${old[$i]}") >/dev/null; then
+                mv "${new[$i]}" "${old[$i]}"
+              fi
+            done
+          fi
           sed -i "s/^UPSTREAM_SHA=.*/UPSTREAM_SHA=$ref/" build.env
           if [ -n "$BUMP_RELEASE" ]; then
             sed -i "s/^UPSTREAM_RELEASE=.*/UPSTREAM_RELEASE=${{ steps.scope.outputs.new }}/" build.env

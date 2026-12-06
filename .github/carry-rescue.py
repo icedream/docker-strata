@@ -52,6 +52,13 @@ def trailer_of(text):
     return m[-1] if m else None
 
 
+def norm(text):
+    text = re.sub(r"\[PATCH( [0-9]+/[0-9]+)?\]", "[PATCH]", text)
+    return "\n".join(
+        l for l in text.splitlines() if not re.match(r"^(From [0-9a-f]{7,} |index )", l)
+    )
+
+
 def call_model(prompt, attempt_note=""):
     system = (
         "You rebase git format-patch files onto a newer upstream base. "
@@ -191,11 +198,23 @@ def main():
             msg = git("log", "-1", "--format=%B").stdout.rstrip("\n") + "\n\n" + trailer + "\n"
             git("commit", "-q", "--amend", "-m", msg)
 
-    # regeneration, same shape as the rebase step's success path
-    for p in os.listdir("patches"):
-        if p.endswith(".patch"):
-            os.remove(os.path.join("patches", p))
-    git("format-patch", f"{new_sha}..HEAD", "-o", os.path.join(os.getcwd(), "patches"))
+    # regeneration: keep each original patch when the regenerated one differs only in
+    # base hashes; a content change lands under the original file name
+    tmp = os.environ.get("TMPDIR", "/tmp") + "/carry-regen"
+    os.makedirs(tmp, exist_ok=True)
+    git("format-patch", f"{new_sha}..HEAD", "-o", tmp)
+    new = sorted(os.path.join(tmp, p) for p in os.listdir(tmp) if p.endswith(".patch"))
+    old = sorted(os.path.join("patches", p) for p in os.listdir("patches") if p.endswith(".patch"))
+    if len(new) != len(old):
+        for p in old:
+            os.remove(p)
+        for p in new:
+            os.rename(p, os.path.join("patches", os.path.basename(p)))
+    else:
+        for n, o in zip(new, old):
+            if norm(open(n).read()) != norm(open(o).read()):
+                os.rename(n, o)
+    env = open("build.env").read().splitlines()
     env = open("build.env").read().splitlines()
     env = [f"UPSTREAM_SHA={new_sha}" if l.startswith("UPSTREAM_SHA=") else l for l in env]
     new_release = os.environ.get("NEW_RELEASE", "")
