@@ -15,8 +15,12 @@ on:
     paths:
       - "patches/**"
       - "build.env"
+      - "rocm.env"
       - "build.sh"
-      - ".github/workflows/**"
+
+concurrency:
+  group: build
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -24,7 +28,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 240
     strategy:
       fail-fast: false
