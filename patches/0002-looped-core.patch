@@ -1,0 +1,59 @@
+From 8cdc1ec9a5f52d13b57f66f5e46f7a1caf679d9c Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Sun, 6 Dec 2026 04:33:50 +0100
+Subject: [PATCH] build(hip): compile the looped core for the flash_next
+ geometry
+
+Upstream v0.2.27 arms STRATA_WITH_LOOP for the q4_lite shape only. The adapter and its core range
+come from the checkpoint's own json, so the looped-core text is geometry-independent; a build with
+STRATA_LOOPED_CORE=1 now compiles it into any geometry. Inert without the variable.
+
+Upstream-PR: https://github.com/Niko1221/Strata/pull/7673
+---
+ Dockerfile.hip        | 3 ++-
+ engine/CMakeLists.txt | 8 ++++++++
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/Dockerfile.hip b/Dockerfile.hip
+index 6c3f07767..43b6de54d 100644
+--- a/Dockerfile.hip
++++ b/Dockerfile.hip
+@@ -83,6 +83,7 @@ COPY . .
+ ARG HIP_ARCHITECTURES=gfx1100
+ ARG BUILD_VISION=none            # none | cpu | gpu
+ ARG BUILD_INKLING=0              # 1 also builds strata-inkling (Inkling-2-Mini) from the same build tree
++ARG BUILD_LOOP=0                 # 1 compiles the looped-core adapter (--loop-adapter) into this geometry
+ # The hipBLASLt the shipped tuning table was calibrated for. The build stops if the base
+ # image carries a different one, rather than silently losing the tuned prefill path.
+ ARG EXPECTED_HIPBLASLT=1.2.2
+@@ -147,7 +148,7 @@ PYEOF
+ # (build_vision_hip, setup.py:4431): it names the program strata-vision-hip, needs
+ # STRATA_VISION_HIP_ARCHS, and refuses STRATA_VISION_CUDA next to STRATA_VISION_HIP
+ # (tools/vision/CMakeLists.txt:22,28) - the two are different programs now.
+-RUN HIP_ARCHITECTURES="$HIP_ARCHITECTURES" BUILD_VISION="$BUILD_VISION" .venv/bin/python - <<'PYEOF'
++RUN HIP_ARCHITECTURES="$HIP_ARCHITECTURES" BUILD_VISION="$BUILD_VISION" STRATA_LOOPED_CORE="$BUILD_LOOP" .venv/bin/python - <<'PYEOF'
+ import os, setup
+ 
+ archs = [a for a in os.environ.get("HIP_ARCHITECTURES", "gfx1100").replace(",", ";").split(";") if a]
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index 7470fcec2..b3f82f917 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -12,6 +12,14 @@
+ cmake_minimum_required(VERSION 3.24)
+ project(strata VERSION 0.1.74.2 LANGUAGES CXX)
+ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
++# Site build: the looped-core adapter (--loop-adapter) compiles for any geometry when STRATA_LOOPED_CORE=1.
++# Upstream arms it for the q4_lite shape only; the adapter and the core range come from the checkpoint's own
++# json, so the other shapes carry the same mechanics. Inert unless the environment sets the variable.
++if("$ENV{STRATA_LOOPED_CORE}" STREQUAL "1" AND NOT STRATA_WITH_LOOP_BUILD)
++  set(STRATA_WITH_LOOP_BUILD ON)
++  add_compile_definitions(STRATA_WITH_LOOP=1)
++  message(STATUS "strata: looped-core adapter compiled in for geometry ${STRATA_GEOMETRY} (STRATA_LOOPED_CORE=1)")
++endif()
+ # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
+ # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
+ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_ggml.cmake)          # which ggml: the vendored third_party/strata-ggml, or -DSTRATA_ORACLE_GGML_DIR (tests only)
+-- 
+2.56.1
+

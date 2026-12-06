@@ -9,10 +9,11 @@ cd "$(dirname "$0")"
 MODE=${1:?mode required: patch-count | dockerfile | args | build}
 VARIANT=${2:?variant required}
 case "$VARIANT" in
-  plain)        PATCHES=1; INKLING=1; DOCKERFILE=Dockerfile.hip; SUFFIX=-hip-gfx1100 ;;
-  q4lite)       PATCHES=2; INKLING=0; DOCKERFILE=Dockerfile.hip; SUFFIX=-q4lite-hip-gfx1100 ;;
-  q4lite-guard) PATCHES=3; INKLING=0; DOCKERFILE=Dockerfile.hip; SUFFIX=-q4lite-guard-hip-gfx1100 ;;
-  *) echo "unknown variant '$VARIANT' (plain | q4lite | q4lite-guard)" >&2; exit 2 ;;
+  plain)        PATCHES=1; INKLING=1; LOOP=0; DOCKERFILE=Dockerfile.hip; SUFFIX=-hip-gfx1100 ;;
+  looped)       PATCHES=2; INKLING=1; LOOP=1; DOCKERFILE=Dockerfile.hip; SUFFIX=-looped-hip-gfx1100 ;;
+  q4lite)       PATCHES=3; INKLING=0; LOOP=0; DOCKERFILE=Dockerfile.hip; SUFFIX=-q4lite-hip-gfx1100 ;;
+  q4lite-guard) PATCHES=4; INKLING=0; LOOP=0; DOCKERFILE=Dockerfile.hip; SUFFIX=-q4lite-guard-hip-gfx1100 ;;
+  *) echo "unknown variant '$VARIANT' (plain | looped | q4lite | q4lite-guard)" >&2; exit 2 ;;
 esac
 
 case "$MODE" in
@@ -27,6 +28,7 @@ ROCM_IMAGE=$ROCM_IMAGE
 HIP_ARCHITECTURES=$HIP_ARCHITECTURES
 BUILD_VISION=$BUILD_VISION
 BUILD_INKLING=$INKLING
+BUILD_LOOP=$LOOP
 EXPECTED_HIPBLASLT=$EXPECTED_HIPBLASLT
 IMAGE_VERSION=$VERSION$SUFFIX
 IMAGE_REVISION=$REVISION
