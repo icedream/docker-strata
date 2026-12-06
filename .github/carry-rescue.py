@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Model-assisted rescue for patches the deterministic carry could not apply.
+
+The rebase step leaves CONFLICT lines in verdict.txt and a work tree in ./up with
+the patches that did apply. For each conflict the model receives the patch, the
+upstream diff of the touched files between the old and the new base, and the
+current file contents, and returns DROP (the change is already upstream) or a
+rewritten patch. Nothing is trusted: a rewrite must survive git am -3 and a DROP
+must pass the reverse-apply check. Afterwards the whole series is replayed onto
+the new base in canonical order, because the variants of build.sh are the first N
+patches and an appended rewrite would land in the wrong variant. When the replay
+is clean the numbered series and the build.env pins are regenerated exactly as
+the deterministic path would have.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+
+UP = "up"
+PROVIDER = os.environ.get("CARRY_PROVIDER", "mistral")
+MODEL = os.environ.get("CARRY_MODEL", {
+    "mistral": "mistral-small-latest",
+    "hetzner": "z-ai/glm-5.3-flash",
+    "anthropic": "claude-haiku-5-5",
+}[PROVIDER])
+API = os.environ.get("CARRY_API_URL") or {
+    "mistral": "https://api.mistral.ai/v1/chat/completions",
+    "hetzner": "https://inference.hetzner.com/v1/chat/completions",
+    "anthropic": "https://api.anthropic.com/v1/messages",
+}[PROVIDER]
+MAX_TOKENS = 8000
+CONTENT_CAP = 15000  # per file
+DIFF_CAP = 30000
+
+
+def git(*args, check=True):
+    p = subprocess.run(("git", "-C", UP) + args, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise RuntimeError(p.stderr.strip() or p.stdout.strip())
+    return p
+
+
+def patch_files(text):
+    return re.findall(r"^diff --git a/(\S+) b/\S+", text, re.M)
+
+
+def trailer_of(text):
+    m = re.findall(r"^Upstream-PR: .*$", text, re.M)
+    return m[-1] if m else None
+
+
+def call_model(prompt, attempt_note=""):
+    system = (
+        "You rebase git format-patch files onto a newer upstream base. "
+        "Output DROP if the patch's change is already contained upstream. "
+        "Otherwise output the full corrected patch between PATCH_BEGIN and PATCH_END, "
+        "keeping the original From:, Date:, Subject:, and trailer lines intact and "
+        "only fixing context/hunk line numbers. No prose."
+    ) + attempt_note
+    if PROVIDER == "anthropic":
+        body = {
+            "model": MODEL,
+            "max_tokens": MAX_TOKENS,
+            "system": system,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        headers = {
+            "content-type": "application/json",
+            "x-api-key": os.environ["CARRY_API_KEY"],
+            "anthropic-version": "2023-06-01",
+        }
+        extract = lambda d: "".join(b.get("text", "") for b in d["content"])
+    else:
+        body = {
+            "model": MODEL,
+            "max_tokens": MAX_TOKENS,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        headers = {
+            "content-type": "application/json",
+            "authorization": "Bearer " + os.environ["CARRY_API_KEY"],
+        }
+        extract = lambda d: d["choices"][0]["message"]["content"]
+    req = urllib.request.Request(API, data=json.dumps(body).encode(), headers=headers)
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return extract(json.loads(r.read()))
+
+
+def build_prompt(text, old_sha, new_sha):
+    files = patch_files(text)
+    parts = ["### patch\n" + text]
+    diff = git("diff", f"{old_sha}..{new_sha}", "--", *files, check=False).stdout
+    if len(diff) > DIFF_CAP:
+        diff = diff[:DIFF_CAP] + "\n[truncated]"
+    parts.append("### upstream diff for the touched files\n" + diff)
+    for f in files:
+        cur = git("show", f"HEAD:{f}", check=False)
+        if cur.returncode == 0:
+            body = cur.stdout
+            if len(body) > CONTENT_CAP:
+                body = body[:CONTENT_CAP] + "\n[truncated]"
+            parts.append(f"### current content of {f}\n{body}")
+    return "\n\n".join(parts)
+
+
+def try_am(path):
+    r = git("am", "-3", path, check=False)
+    if r.returncode != 0:
+        git("am", "--abort", check=False)
+    return r
+
+
+def main():
+    if not os.environ.get("CARRY_API_KEY"):
+        sys.exit(0)  # no rescue configured; the conflict report path stands
+    old_sha = os.environ["OLD_SHA"]
+    new_sha = os.environ["NEW_SHA"]
+    conflicts = [
+        line.split("CONFLICT: ", 1)[1].strip()
+        for line in open("verdict.txt")
+        if line.startswith("CONFLICT: ")
+    ]
+    notes = []
+    rewritten = {}
+    for name in conflicts:
+        path = os.path.join(os.getcwd(), "patches", name)
+        text = open(path).read()
+        trailer = trailer_of(text)
+        prompt = build_prompt(text, old_sha, new_sha)
+        failure = ""
+        for attempt in (1, 2):
+            reply = call_model(prompt, f"\nLast attempt failed: {failure}" if failure else "")
+            if reply.strip().upper().startswith("DROP"):
+                if git("apply", "--reverse", "--check", path, check=False).returncode == 0:
+                    lines = [
+                        f"dropped: {name} (already upstream, model-verified)"
+                        if l.startswith(f"CONFLICT: {name}") else l
+                        for l in open("verdict.txt").read().splitlines()
+                    ]
+                    open("verdict.txt", "w").write("\n".join(lines) + "\n")
+                    notes.append(f"{name} dropped as already upstream")
+                    break
+                failure = "DROP rejected: reverse-apply check failed"
+                continue
+            m = re.search(r"PATCH_BEGIN\s*\n(.*?)\n\s*PATCH_END", reply, re.S)
+            if not m:
+                failure = "no PATCH_BEGIN/PATCH_END in reply"
+                continue
+            open("/tmp/candidate.patch", "w").write(m.group(1) + "\n")
+            if try_am("/tmp/candidate.patch").returncode == 0:
+                fixed = f"/tmp/fixed-{name}"
+                open(fixed, "w").write(m.group(1) + "\n")
+                rewritten[name] = (fixed, trailer)
+                notes.append(f"{name} rewritten")
+                break
+            failure = "candidate did not apply"
+    if rewritten:
+        lines = [
+            f"carried: {name} (rewritten)" if l.startswith(f"CONFLICT: {name}") else l
+            for l in open("verdict.txt").read().splitlines()
+        ]
+        open("verdict.txt", "w").write("\n".join(lines) + "\n")
+    if not notes:
+        sys.exit(0)
+    if any(l.startswith("CONFLICT: ") for l in open("verdict.txt").read().splitlines()):
+        sys.exit(0)
+
+    # replay the full series in canonical order on top of the new base
+    git("reset", "--hard", new_sha)
+    git("clean", "-fd")
+    for l in open("verdict.txt").read().splitlines():
+        if l.startswith("dropped:"):
+            continue
+        name = re.sub(r" \(rewritten\)$", "", l.split(": ", 1)[1])
+        src, trailer = rewritten.get(name, (os.path.join(os.getcwd(), "patches", name), None))
+        if try_am(src).returncode != 0:
+            lines = [
+                f"CONFLICT: {name}" if name in ln else ln
+                for ln in open("verdict.txt").read().splitlines()
+            ]
+            open("verdict.txt", "w").write("\n".join(lines) + "\n")
+            print(f"replay failed for {name}", file=sys.stderr)
+            sys.exit(0)
+        if trailer and trailer not in git("log", "-1", "--format=%B").stdout:
+            msg = git("log", "-1", "--format=%B").stdout.rstrip("\n") + "\n\n" + trailer + "\n"
+            git("commit", "-q", "--amend", "-m", msg)
+
+    # regeneration, same shape as the rebase step's success path
+    for p in os.listdir("patches"):
+        if p.endswith(".patch"):
+            os.remove(os.path.join("patches", p))
+    git("format-patch", f"{new_sha}..HEAD", "-o", os.path.join(os.getcwd(), "patches"))
+    env = open("build.env").read().splitlines()
+    env = [f"UPSTREAM_SHA={new_sha}" if l.startswith("UPSTREAM_SHA=") else l for l in env]
+    new_release = os.environ.get("NEW_RELEASE", "")
+    if os.environ.get("BUMP_RELEASE") and new_release:
+        env = [
+            f"UPSTREAM_RELEASE={new_release}" if l.startswith("UPSTREAM_RELEASE=") else l
+            for l in env
+        ]
+    open("build.env", "w").write("\n".join(env) + "\n")
+
+    if os.path.exists("carry.md"):
+        with open("carry.md", "a") as f:
+            f.write("\n**Rescued by model:** " + "; ".join(notes) + "\n")
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a") as f:
+            f.write("resolved=1\n")
+
+
+if __name__ == "__main__":
+    main()

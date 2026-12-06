@@ -1,10 +1,11 @@
 name: carry
 
 # Renovate opens the ticket (the tracker line in build.env); this workflow does the carry on that
-# PR: drop patches upstream already merged, rebase the rest onto the new upstream commit, regenerate
-# the numbered series, move the UPSTREAM_* pins, and prepend a short carry note to the PR body.
-# Conflicts stop the carry with a report instead of a broken PR. Idempotent: a re-run on an
-# already-carried branch exits early.
+# PR: drop patches upstream already merged, rebase the rest onto the new upstream commit (3-way for
+# context drift), regenerate the numbered series, and move the UPSTREAM_* pins. A patch that still
+# conflicts is offered to a small model (.github/carry-rescue.py) that may rewrite or drop it;
+# its output only lands if git am accepts it. Idempotent: a re-run on an already-carried branch
+# exits early.
 
 on:
   pull_request:
@@ -67,7 +68,7 @@ jobs:
             echo "skip=1" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git clone --quiet --filter=blob:none "https://github.com/${UPSTREAM_REPO}" up
+          git clone --quiet "https://github.com/${UPSTREAM_REPO}" up
           git -C up checkout -q "$ref"
           base=$(git -C up rev-parse HEAD)
           git -C up config user.name "github-actions[bot]"
@@ -78,7 +79,7 @@ jobs:
             n=$(basename "$p")
             if git -C up apply --reverse --check "$GITHUB_WORKSPACE/$p" 2>/dev/null; then
               echo "dropped: $n (already upstream)" >> verdict.txt
-            elif git -C up am -q "$GITHUB_WORKSPACE/$p"; then
+            elif git -C up am -3 -q "$GITHUB_WORKSPACE/$p"; then
               echo "carried: $n" >> verdict.txt
             else
               git -C up am --abort
@@ -114,8 +115,18 @@ jobs:
             if [ -n "$conflicted" ]; then printf '\n**Conflict:** %s\n' "$conflicted"; fi
           } > carry.md
 
+      - name: Rescue conflicting patches with the model
+        if: steps.scope.outputs.skip != '1' && steps.rebase.outputs.conflict == '1'
+        id: rescue
+        env:
+          CARRY_API_KEY: "${{ secrets.CARRY_API_KEY }}"
+          OLD_SHA: "${{ steps.scope.outputs.oldsha }}"
+          NEW_SHA: "${{ steps.rebase.outputs.sha }}"
+          NEW_RELEASE: "${{ steps.scope.outputs.new }}"
+        run: python3 .github/carry-rescue.py
+
       - name: Commit the carry
-        if: steps.scope.outputs.skip != '1' && steps.rebase.outputs.skip != '1' && steps.rebase.outputs.conflict != '1'
+        if: steps.scope.outputs.skip != '1' && steps.rebase.outputs.skip != '1' && (steps.rebase.outputs.conflict != '1' || steps.rescue.outputs.resolved == '1')
         run: |
           set -eu
           git config user.name "github-actions[bot]"
@@ -125,7 +136,7 @@ jobs:
           git push origin "HEAD:${{ github.event.pull_request.head.ref }}"
 
       - name: Update the PR description
-        if: steps.scope.outputs.skip != '1' && steps.rebase.outputs.skip != '1' && steps.rebase.outputs.conflict != '1'
+        if: steps.scope.outputs.skip != '1' && steps.rebase.outputs.skip != '1' && (steps.rebase.outputs.conflict != '1' || steps.rescue.outputs.resolved == '1')
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
@@ -134,7 +145,7 @@ jobs:
           gh pr edit "${{ github.event.pull_request.number }}" --body-file new-body.md
 
       - name: Report conflicts
-        if: steps.rebase.outputs.conflict == '1'
+        if: steps.rebase.outputs.conflict == '1' && steps.rescue.outputs.resolved != '1'
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
