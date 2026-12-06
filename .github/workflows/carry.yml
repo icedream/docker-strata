@@ -13,7 +13,6 @@ on:
 permissions:
   contents: write
   pull-requests: write
-  models: read
 
 concurrency:
   group: carry-${{ github.event.pull_request.head.ref }}
@@ -25,7 +24,6 @@ env:
   TAGGED: "1"        # the tracker holds a tag name; resolve it to a commit
   BUMP_RELEASE: "1"  # the carry also moves UPSTREAM_RELEASE
   BOT_ACTORS: "skplx-renovate[bot] renovate[bot]"
-  MODEL_CANDIDATES: "anthropic/claude-haiku-5.5 anthropic/claude-haiku-4.5 openai/gpt-4.1-mini openai/gpt-4o-mini"
 
 jobs:
   carry:
@@ -104,31 +102,15 @@ jobs:
 
       - name: Write the carry summary
         if: steps.scope.outputs.skip != '1' && steps.rebase.outputs.skip != '1'
-        env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
+          dropped=$(sed -n 's/^dropped: //p' verdict.txt | paste -sd, -)
+          carried=$(sed -n 's/^carried: //p' verdict.txt | paste -sd, -)
           {
-            echo "${TRACKER_KEY}: ${{ steps.scope.outputs.old }} -> ${{ steps.scope.outputs.new }}"
-            echo "upstream commit: ${{ steps.scope.outputs.oldsha }} -> ${{ steps.rebase.outputs.sha }}"
-            echo; cat verdict.txt; echo
-            echo "upstream commits in the carry range:"; cat upstream-log.txt
-          } > context.txt
-          for m in $MODEL_CANDIDATES; do
-            body=$(jq -n --arg c "$(cat context.txt)" '{
-              messages: [
-                { role: "system", content: "You write the carry section of a pull request body. Terse markdown, at most six lines, no preamble: what was carried, which patches were dropped as already upstream, which were carried, and - on conflict - which upstream commits collide with which patch." },
-                { role: "user", content: $c }
-              ], max_tokens: 700
-            }')
-            if out=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" \
-                  -d "$body" "https://models.github.ai/inference/chat/completions") \
-               && summary=$(echo "$out" | jq -r '.choices[0].message.content // empty') && [ -n "$summary" ]; then
-              echo "model: $m" >> "$GITHUB_STEP_SUMMARY"
-              break
-            fi
-          done
-          [ -n "${summary:-}" ] || summary="$(cat context.txt)"
-          printf '%s\n' "$summary" > carry.md
+            printf '**Carry:** %s -> %s (`%s` -> `%s`)\n' "${{ steps.scope.outputs.old }}" "${{ steps.scope.outputs.new }}" "${{ steps.scope.outputs.oldsha:0:9 }}" "${{ steps.rebase.outputs.sha:0:9 }}"
+            if [ -n "$dropped" ]; then printf '\n**Dropped, already merged upstream:** %s\n' "$dropped"; fi
+            printf '\n**Carried:** %s\n' "$carried"
+          } > carry.md
 
       - name: Commit the carry
         if: steps.scope.outputs.skip != '1' && steps.rebase.outputs.skip != '1' && steps.rebase.outputs.conflict != '1'
@@ -137,7 +119,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add patches build.env
-          git commit -q -m "carry: rebase the patch set onto ${{ steps.scope.outputs.new }}"
+          git commit -q -m "build: carry the patch set onto ${{ steps.scope.outputs.new }}"
           git push origin "HEAD:${{ github.event.pull_request.head.ref }}"
 
       - name: Update the PR description
@@ -154,6 +136,7 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
-          { printf '**The carry did not apply cleanly.**\n\n'; cat carry.md; } > comment.md
+          { printf '**The carry did not apply cleanly.**\n\n'; cat carry.md
+            printf '\n<details><summary>upstream commits in range</summary>\n\n```\n'; head -20 upstream-log.txt; printf '\n```\n</details>\n'; } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md
           exit 1
