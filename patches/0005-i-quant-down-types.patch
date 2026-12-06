@@ -1,0 +1,106 @@
+From 33c3bc72fbb4a4967847a017c87a053df0fc0d78 Mon Sep 17 00:00:00 2001
+From: lucasezer <lucasezer@gmail.com>
+Date: Sun, 6 Dec 2026 14:50:20 -0300
+Subject: [PATCH] [Engine] i-quant down types for the Qwen4 grouped experts and
+ their int8 prompt path
+
+A mixed-type GGUF of Qwen4-35B-A3B (IST-DASLab GSQ-RCO IQ3_XXS: one quant
+type per tensor, chosen by a size-budgeted search) puts IQ2_XXS, IQ2_XS and
+IQ2_S on the down projection of some layers. STRATA_D_FMTS had no IQ2 down
+entry, so the engine refused the file at start ("layer 1's experts are
+?/IQ2_XXS ... which this engine has no GPU kernels for"). The IQ2 Fmt<T>
+already exist for gate/up, and the Qwen4 down rows (n_ff 512) are whole
+256-value blocks, so the down list takes them as it is.
+
+The int8 prompt kernels decode IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S for gate/up
+but i8_d_type left them out as downs, so every layer with one of them as its
+down ran the slower path. They are added to i8_d_type, the down dispatch and
+i8_smem_bytes (whose down branch fell back to the Q2_0 table size and would
+under-count the IQ2_S grid), with the whole-256-block rule of Q5_K / Q6_K
+generalized to every 256-value down type.
+
+Types that already had kernels take the same code as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Upstream-PR: https://github.com/Niko1221/Strata/pull/8473
+---
+ engine/src/kernels/cuda/i8_expert.cuh | 10 ++++++----
+ engine/src/kernels/cuda/iq_kernels.cu | 13 +++++++++----
+ 2 files changed, 15 insertions(+), 8 deletions(-)
+
+diff --git a/engine/src/kernels/cuda/i8_expert.cuh b/engine/src/kernels/cuda/i8_expert.cuh
+index a08f895..c72a441 100644
+--- a/engine/src/kernels/cuda/i8_expert.cuh
++++ b/engine/src/kernels/cuda/i8_expert.cuh
+@@ -60,9 +60,9 @@ __host__ __device__ constexpr bool i8_wide_scale(int t) { return t == 23; }   //
+ __host__ __device__ constexpr bool i8_sign_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22; }
+ __host__ __device__ constexpr bool i8_gu_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 12 || t == 13 || t == 14 || t == 8; }   // (42: the Q2_0 pack gate/up; 8: Q8_0 gate/up of the Qwen3.6 Q8_0 set and the one Q8_0 layer of UD-Q6_K_XL)
+ #ifdef STRATA_Q4_OPT   // qwen4-opt: Q4_K down (type 12, UD-IQ4_XS / UD-IQ4_NL of Qwen4-35B-A3B) in the q4_lite build only
+-__host__ __device__ constexpr bool i8_d_type(int t) { return t == 12 || t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 13 || t == 14; }
++__host__ __device__ constexpr bool i8_d_type(int t) { return t == 12 || t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 13 || t == 14 || t == 16 || t == 17 || t == 18 || t == 21 || t == 22; }   // + the i-quant downs of mixed-type builds (IST-DASLab GSQ-RCO)
+ #else
+-__host__ __device__ constexpr bool i8_d_type(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 13 || t == 14; }
++__host__ __device__ constexpr bool i8_d_type(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 13 || t == 14 || t == 16 || t == 17 || t == 18 || t == 21 || t == 22; }   // + the i-quant downs of mixed-type builds (IST-DASLab GSQ-RCO)
+ #endif   // (13, 14: Q5_K / Q6_K down of UD-Q4_K_XL; n_ff must be a whole number of 256-value super-blocks, native_expert_i8_supported)
+ // Third wave: the K-quants Q4_K (12), Q5_K (13), Q6_K (14) as gate/up and Q5_1 (7) as down.  Q4_K / Q5_K / Q5_1 have a per-32-value minimum: w = base * s * q + min, so
+ // sum w x = d_x (base s sum(q a) + min sum(a)): the kernel keeps d_x * sum(a) of every activation block in shared memory (s_as, summed with dp4a when the block is staged) and
+@@ -1191,10 +1191,12 @@ size_t i8_smem_bytes(int gu, int dt, int tm, bool gg = false) {
+                      gu == 8 ? i8_sm<8>(tm, gg) : i8_sm<22>(tm, gg);
+ #ifdef STRATA_Q4_OPT
+     const size_t b = dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
+-                     dt == 14 ? i8_sm<14>(tm, gg) : i8_sm<42>(tm, gg);
++                     dt == 14 ? i8_sm<14>(tm, gg) : dt == 16 ? i8_sm<16>(tm, gg) : dt == 17 ? i8_sm<17>(tm, gg) : dt == 18 ? i8_sm<18>(tm, gg) :
++                     dt == 21 ? i8_sm<21>(tm, gg) : dt == 22 ? i8_sm<22>(tm, gg) : i8_sm<42>(tm, gg);   // (the i-quant downs)
+ #else
+     const size_t b = dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
+-                     dt == 14 ? i8_sm<14>(tm, gg) : i8_sm<42>(tm, gg);
++                     dt == 14 ? i8_sm<14>(tm, gg) : dt == 16 ? i8_sm<16>(tm, gg) : dt == 17 ? i8_sm<17>(tm, gg) : dt == 18 ? i8_sm<18>(tm, gg) :
++                     dt == 21 ? i8_sm<21>(tm, gg) : dt == 22 ? i8_sm<22>(tm, gg) : i8_sm<42>(tm, gg);   // (the i-quant downs)
+ #endif
+     return a > b ? a : b;
+ }
+diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
+index 81c7331..f0993ec 100644
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -932,9 +932,9 @@ STRATA_TQP_FMT(149)
+ // Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
+ // Q4_K / IQ3_XXS / IQ3_S / Q3_K / Q2_K as well: Unsloth UD-* and heretic down experts
+ #ifdef STRATA_Q6K_EXPERTS
+-#define STRATA_D_FMTS(X) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
++#define STRATA_D_FMTS(X) X(16) X(17) X(22) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
+ #else
+-#define STRATA_D_FMTS(X) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
++#define STRATA_D_FMTS(X) X(16) X(17) X(22) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
+ #endif
+ #define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
+ template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
+@@ -6981,10 +6981,10 @@ size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, i
+ bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
+ #ifdef STRATA_Q4_OPT   // qwen4-opt: Q4_K (type 12) as the down type, needs a whole number of 256-value super-blocks like Q5_K / Q6_K, and STRATA_Q4_OPT != 0
+     return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && (L.d_type != 12 || strata::core::q4_opt_enabled()) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
+-           L.n_ff % 128 == 0 && ((L.d_type != 12 && L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
++           L.n_ff % 128 == 0 && (i8_block_vals(L.d_type) != 256 || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
+ #else
+     return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
+-           L.n_ff % 128 == 0 && ((L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
++           L.n_ff % 128 == 0 && (i8_block_vals(L.d_type) != 256 || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
+ #endif
+            i8_smem_bytes(L.gu_type, L.d_type, 2) <= i8_smem_limit();                  // the smallest tile fits the device's shared memory per block
+ }
+@@ -7102,6 +7102,11 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
+ #endif
+     else if (L.d_type == 13) i8_launch<13, false>(tm, a, s);
+     else if (L.d_type == 14) i8_launch<14, false>(tm, a, s);
++    else if (L.d_type == 16) i8_launch<16, false>(tm, a, s);   // i-quant downs (mixed-type builds such as IST-DASLab GSQ-RCO)
++    else if (L.d_type == 17) i8_launch<17, false>(tm, a, s);
++    else if (L.d_type == 18) i8_launch<18, false>(tm, a, s);
++    else if (L.d_type == 21) i8_launch<21, false>(tm, a, s);
++    else if (L.d_type == 22) i8_launch<22, false>(tm, a, s);
+     else i8_launch<42, false>(tm, a, s);
+     check("native_expert_i8/down");
+ }
+-- 
+2.56.1
+

@@ -26,14 +26,15 @@ or `Upstream-PR: none`. Generate new patches with `git format-patch` from the fo
 | --- | --- | --- | --- |
 | `plain` | 1 | built | `-hip-gfx1100` |
 | `looped` | 2 | built | `-looped-hip-gfx1100` |
-| `q4lite` | 3 | not built | `-q4lite-hip-gfx1100` |
-| `q4lite-guard` | 4 | not built | `-q4lite-guard-hip-gfx1100` |
+| `q4lite` | 5 | not built | `-q4lite-hip-gfx1100` |
 
 The plain image is a `flash_next` geometry build and refuses the Qwen4 GGUF packs; patch 2
 compiles the looped-core adapter (`--loop-adapter`) into that geometry, patch 3 switches the
 compiled geometry to `q4_lite`, patch 4 adds the serve guard ported from the PR named in its
-trailer. The loop hook is inert unless the build sets `BUILD_LOOP=1`, so the q4lite variants that
-sit above patch 2 in the count build exactly as before.
+trailer, and patch 5 adds the i-quant down types that the GSQ-RCO Qwen4 builds need. The loop hook
+is inert unless the build sets `BUILD_LOOP=1`, and the guard is inert unless a run config sets
+`tool_loop_max_repeats`, so one `q4lite` image serves every Qwen4 pack. The former `q4lite-guard`
+suffix is gone.
 
 ## Building
 
@@ -41,8 +42,8 @@ CI builds every variant and pushes to the registry in `build.env` (`ghcr.io/iced
 Locally:
 
 ```sh
-./build.sh build q4lite-guard my-version
-./build.sh build q4lite-guard my-version --push   # needs registry credentials
+./build.sh build q4lite my-version
+./build.sh build q4lite my-version --push   # needs registry credentials
 ```
 
 ## Rolling to a new upstream release
