@@ -1,0 +1,33 @@
+name: models-probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  models: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Probe candidate model routes
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          for url in "https://models.github.ai/inference/chat/completions" "https://models.inference.ai.azure.com/chat/completions"; do
+            for m in "anthropic/claude-haiku-5.5" "claude-haiku-4.5" "gpt-4.1" "openai/gpt-4.1"; do
+              code=$(curl -sS -o /tmp/resp.txt -w "%{http_code}" -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" \
+                -d "{\"model\":\"$m\",\"messages\":[{\"role\":\"user\",\"content\":\"say ok\"}],\"max_tokens\":5}" "$url")
+              echo "== $url [$m] -> $code : $(head -c 160 /tmp/resp.txt | tr '\n' ' ')"
+            done
+          done
+
+      - name: List models
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          code=$(curl -sS -o /tmp/models.txt -w "%{http_code}" -H "Authorization: Bearer $GH_TOKEN" "https://models.github.ai/models")
+          echo "GET /models -> $code"
+          head -c 300 /tmp/models.txt
+          echo
+          jq -r '.[].id' /tmp/models.txt 2>/dev/null | grep -aiE "haiku|mini|flash|luna" | head -10 || true
