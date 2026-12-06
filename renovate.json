@@ -6,14 +6,10 @@
   "schedule": [
     "on sunday"
   ],
-  "prBodyNotes": [
-    "The ROCm bump fails the image's hipBLASLt check until EXPECTED_HIPBLASLT matches the new base.",
-    "The release tracker PR is a carry ticket: re-port the patches, then update UPSTREAM_RELEASE and UPSTREAM_SHA by hand."
-  ],
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Newest Strata release, tracked into LATEST_RELEASE_SEEN as a carry ticket",
+      "description": "Newest Strata release, tracked in LATEST_RELEASE_SEEN",
       "managerFilePatterns": [
         "/^build\\.env$/"
       ],
@@ -39,5 +35,15 @@
       "extractVersionTemplate": "^(?<version>\\d+\\.\\d+\\.\\d+)-full$"
     }
   ],
-  "rebaseWhen": "never"
+  "rebaseWhen": "never",
+  "packageRules": [
+    {
+      "matchPackageNames": [
+        "Niko1221/Strata"
+      ],
+      "prBodyNotes": [
+        "The carry workflow rebases the patch set onto this release and pushes the result here. Merge once it is green; if it reports a conflict, a patch needs a human first."
+      ]
+    }
+  ]
 }
