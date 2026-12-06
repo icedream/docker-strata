@@ -11,23 +11,12 @@ jobs:
   probe:
     runs-on: ubuntu-26.04
     steps:
-      - name: Enumerate models
+      - name: Headers and body shape
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           set -u
-          for url in "https://models.github.ai/models" "https://models.github.ai/inference/models"; do
-            code=$(curl -sS -o /tmp/models.txt -w "%{http_code}" -H "Authorization: Bearer $GH_TOKEN" "$url" || echo curlfail)
-            echo "== GET $url -> $code : $(head -c 120 /tmp/models.txt | tr '\n' ' ')"
-            jq -r '.[].id' /tmp/models.txt 2>/dev/null | grep -aiE "haiku|mini|luna|flash" | head -8
-          done
-
-      - name: Probe chat paths
-        env: { GH_TOKEN: "${{ github.token }}" }
-        run: |
-          set -u
-          for path in "/inference/chat/completions" "/inference/v1/chat/completions" "/chat/completions" "/v1/chat/completions"; do
-            code=$(curl -sS -o /tmp/resp.txt -w "%{http_code}" -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" \
-              -d '{"model":"gpt-4.1","messages":[{"role":"user","content":"say ok"}],"max_tokens":5}' \
-              "https://models.github.ai$path" || echo curlfail)
-            echo "== POST $path -> $code : $(head -c 200 /tmp/resp.txt | tr '\n' ' ')"
-          done
+          code=$(curl -sS -D /tmp/h.txt -o /tmp/resp.txt -w "%{http_code}" -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" \
+            -d '{"model":"gpt-4.1","messages":[{"role":"user","content":"say ok"}],"max_tokens":5}' \
+            "https://models.github.ai/inference/chat/completions")
+          echo "status: $code"; cat /tmp/h.txt; echo "body: $(cat /tmp/resp.txt)"
+          echo "=== DNS ==="; getent hosts models.github.ai; echo "=== via runner proxy env ==="; env | grep -iE "proxy" || echo "(no proxy vars)"
