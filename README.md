@@ -26,12 +26,13 @@ or `Upstream-PR: none`. Generate new patches with `git format-patch` from the fo
 | --- | --- | --- | --- |
 | `plain` | 1 | built | `-hip-gfx1100` |
 | `looped` | 2 | built | `-looped-hip-gfx1100` |
-| `q4lite` | 5 | not built | `-q4lite-hip-gfx1100` |
+| `q4lite` | 6 | not built | `-q4lite-hip-gfx1100` |
 
 The plain image is a `flash_next` geometry build and refuses the Qwen4 GGUF packs; patch 2
 compiles the looped-core adapter (`--loop-adapter`) into that geometry, patch 3 switches the
 compiled geometry to `q4_lite`, patch 4 adds the serve guard ported from the PR named in its
-trailer, and patch 5 adds the i-quant down types that the GSQ-RCO Qwen4 builds need. The loop hook
+trailer, patch 5 adds the i-quant down formats that a mixed-type pack needs (the two table lines of
+upstream #8211), and patch 6 adds their int8 prompt kernels (upstream #8473). The loop hook
 is inert unless the build sets `BUILD_LOOP=1`, and the guard is inert unless a run config sets
 `tool_loop_max_repeats`, so one `q4lite` image serves every Qwen4 pack. The former `q4lite-guard`
 suffix is gone.
