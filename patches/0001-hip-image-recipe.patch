@@ -9,7 +9,6 @@ unchanged from icedream-0.2.22. The engine HIP virtual memory patch that branch 
 by 0.2.26 (engine/src/core/vmm.cpp references HIP and --vram-elastic is no longer NVIDIA-gated), and
 0.2.26 is the release that adds Qwen4-35B-A3B as strata-q4-lite (engine 0.1.74).
 
-Upstream-PR: none
 ---
  Dockerfile.hip             | 226 +++++++++++++++++++++++++++++++++++++
  docker-entrypoint-serve.sh |  34 ++++++

@@ -9,7 +9,6 @@ Qwen4 for the Unsloth GGUF files. This image is that second program: the same tr
 geometry switched to q4_lite, so it serves Qwen4 GGUF packs and not the Flash-Next 125B (that one keeps
 the plain 0.2.27 image).
 
-Upstream-PR: none
 ---
  engine/cmake/strata_geometry.cmake | 2 +-
  1 file changed, 1 insertion(+), 1 deletion(-)

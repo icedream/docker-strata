@@ -17,8 +17,9 @@ patches/      0001-*.patch ... applied in numeric order onto the pinned upstream
 ## Patch conventions
 
 One numbered patch per change, applied in numeric order; the count applied selects the variant.
-Every patch carries an `Upstream-PR:` trailer: the full URL of the upstream PR it was ported from,
-or `Upstream-PR: none`. Generate new patches with `git format-patch` from the fork branch.
+A patch ported from an upstream PR carries an `Upstream-PR:` trailer with that PR's full URL. A
+patch that is the site's own work carries no trailer at all. Generate new patches with `git
+format-patch` from the fork branch.
 
 ## Variants
 
