@@ -27,14 +27,15 @@ format-patch` from the fork branch.
 | --- | --- | --- | --- |
 | `plain` | 1 | built | `-hip-gfx1100` |
 | `looped` | 2 | built | `-looped-hip-gfx1100` |
-| `q4lite` | 6 | not built | `-q4lite-hip-gfx1100` |
+| `q4lite` | 7 | not built | `-q4lite-hip-gfx1100` |
 
 The plain image is a `flash_next` geometry build and refuses the Qwen4 GGUF packs; patch 2
 compiles the looped-core adapter (`--loop-adapter`) into that geometry, patch 3 switches the
 compiled geometry to `q4_lite`, patch 4 adds the serve guard ported from the PR named in its
 trailer, patch 5 adds the int8 prompt kernels for i-quant down projections (upstream #8473), which a
-mixed-type pack needs to read its prompts at full speed, and patch 6 switches the HIP dequant kernels
-to the wide form and vectorizes the packed Q8_0 path (upstream #8430). The loop hook
+mixed-type pack needs to read its prompts at full speed, patch 6 switches the HIP dequant kernels
+to the wide form and vectorizes the packed Q8_0 path (upstream #8430), and patch 7 makes the in-place
+Q8_0 repack and the RDNA3 MMVQ helpers available (upstream #8432). The loop hook
 is inert unless the build sets `BUILD_LOOP=1`, and the guard is inert unless a run config sets
 `tool_loop_max_repeats`, so one `q4lite` image serves every Qwen4 pack. The former `q4lite-guard`
 suffix is gone.
