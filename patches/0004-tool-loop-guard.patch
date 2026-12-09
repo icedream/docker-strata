@@ -1,7 +1,7 @@
-From 7e312fdcdfaf5dd00c127f9213a5ddfe3e9b3c24 Mon Sep 17 00:00:00 2001
+From 1d9c1d0e94211995305081dfa292294351a7294d Mon Sep 17 00:00:00 2001
 From: icedream <icedream@icedream.tech>
 Date: Sat, 5 Dec 2026 12:06:06 +0100
-Subject: [PATCH 3/3] serve: the #963 tool-loop guard, ported to 0.2.27
+Subject: [PATCH 4/5] serve: the #963 tool-loop guard, ported to 0.2.27
 
 An unchanged (assistant tool_call, tool result) pair repeated tool_loop_max_repeats times at the end
 of a request is answered with an explicit no-progress notice instead of running the engine. Opt-in via
@@ -16,10 +16,10 @@ Upstream-PR: https://github.com/Niko1221/Strata/pull/963
  1 file changed, 89 insertions(+)
 
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index 1091a016c..4afb66564 100644
+index ad00bc815..93f6033ff 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -515,6 +515,78 @@ class ReadyDeadline:
+@@ -523,6 +523,78 @@ class ReadyDeadline:
  PEER_STALL_S = _timeout_env("STRATA_PEER_STALL_S", 120.0)
  
  
@@ -98,7 +98,7 @@ index 1091a016c..4afb66564 100644
  # ------------------------------------------------------------------------------------------------ engines
  
  
-@@ -8845,6 +8917,13 @@ def make_handler(svc: Service):
+@@ -8878,6 +8950,13 @@ def make_handler(svc: Service):
              messages, tools, kw = openai_to_messages(req)
              require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
              self._no_local_images(messages)
@@ -112,7 +112,7 @@ index 1091a016c..4afb66564 100644
              if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                  tools = None
              force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
-@@ -9189,6 +9268,13 @@ def make_handler(svc: Service):
+@@ -9222,6 +9301,13 @@ def make_handler(svc: Service):
              req = svc.with_shared(req, "anthropic")
              messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
              self._no_local_images(messages)
@@ -126,7 +126,7 @@ index 1091a016c..4afb66564 100644
              callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
              if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                  tools = callable_tools = None
-@@ -10415,6 +10501,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -10454,6 +10540,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
          if budget:
              print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                    flush=True)

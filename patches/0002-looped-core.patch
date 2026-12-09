@@ -1,7 +1,7 @@
-From 9cc2821c53aaa43eb1f6f3f07e8699dfe92476ca Mon Sep 17 00:00:00 2001
+From 14b99b3bf34f30b51cb99d19bc3335a342d07aec Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Sun, 6 Dec 2026 04:33:50 +0100
-Subject: [PATCH 2/4] build(hip): compile the looped core for the flash_next
+Subject: [PATCH 2/5] build(hip): compile the looped core for the flash_next
  geometry
 
 Upstream v0.2.27 arms STRATA_WITH_LOOP for the q4_lite shape only. The adapter and its core range
@@ -36,12 +36,12 @@ index 6c3f07767..43b6de54d 100644
  
  archs = [a for a in os.environ.get("HIP_ARCHITECTURES", "gfx1100").replace(",", ";").split(";") if a]
 diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
-index aba611ed1..e5f08a82a 100644
+index 7b3070346..3362ab702 100644
 --- a/engine/CMakeLists.txt
 +++ b/engine/CMakeLists.txt
 @@ -12,6 +12,14 @@
  cmake_minimum_required(VERSION 3.24)
- project(strata VERSION 0.1.75.0 LANGUAGES CXX)
+ project(strata VERSION 0.1.77 LANGUAGES CXX)
  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 +# Site build: the looped-core adapter (--loop-adapter) compiles for any geometry when STRATA_LOOPED_CORE=1.
 +# Upstream arms it for the q4_lite shape only; the adapter and the core range come from the checkpoint's own
