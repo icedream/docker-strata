@@ -1,24 +1,11 @@
-From b9e407a3cd97a5d19bae30d660777643ebf776fc Mon Sep 17 00:00:00 2001
-From: lucasezer <lucasezer@gmail.com>
-Date: Sun, 6 Dec 2026 19:25:54 -0300
-Subject: [PATCH] [Engine] int8 prompt kernels for i-quant downs
- (IQ2_XXS..IQ3_S, IQ4_XS)
+From f971eb3809dba7fad42f9c6a9ca0b73b9de3a712 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Wed, 9 Dec 2026 01:27:58 +0100
+Subject: [PATCH] build(hip): int8 prompt kernels for i-quant downs
 
-The int8 prompt kernels decode IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S /
-IQ4_XS for gate/up, but i8_d_type left them out as downs, so a layer with one
-of them as its down fell back to the slower prompt path whenever it did not
-take the fused kernels. Mixed-type builds put exactly these on the down
-(IST-DASLab GSQ-RCO Qwen4 GGUFs; Unsloth UD-IQ3_S has IQ4_XS downs).
+Rebase of pull/8473 onto v0.2.29. The int8 prompt kernels decode IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS for gate/up already, but i8_d_type left them out as downs, so any layer with one of them as its down fell back to the slower prompt path when it did not take the fused kernels. Mixed-type builds put exactly these on the down: the IST-DASLab GSQ-RCO Qwen4 GGUFs, and IQ4_XS on 16 of 40 layers of Unsloth UD-IQ3_S.
 
-They are added to i8_d_type, the down dispatch of native_expert_i8 and
-i8_smem_bytes (whose down branch fell back to the Q2_0 size and would
-under-count the IQ2_S grid); the whole-256-block rule of the K-quant downs in
-native_expert_i8_supported is written as i8_block_vals(d_type) != 256 ||
-n_ff % 256 == 0, the same rule for them and the one the new types need.
-
-Types that already had int8 down kernels take the same branch as before.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+0.2.29 moved i8_expert.cuh and gave native_expert_i8_supported a q4_opt_lossy branch, so this is a hand rebase rather than the PR patch verbatim; the change is the same one: the six types in i8_d_type, their tile size in i8_smem_bytes, the whole-block rule written as i8_block_vals(d_type) != 256, and their launch instances in the down dispatch.
 
 Upstream-PR: https://github.com/Niko1221/Strata/pull/8473
 ---
@@ -27,12 +14,12 @@ Upstream-PR: https://github.com/Niko1221/Strata/pull/8473
  2 files changed, 14 insertions(+), 6 deletions(-)
 
 diff --git a/engine/src/kernels/cuda/i8_expert.cuh b/engine/src/kernels/cuda/i8_expert.cuh
-index a08f895..57cba99 100644
+index d2381c1..c33a3db 100644
 --- a/engine/src/kernels/cuda/i8_expert.cuh
 +++ b/engine/src/kernels/cuda/i8_expert.cuh
 @@ -60,9 +60,9 @@ __host__ __device__ constexpr bool i8_wide_scale(int t) { return t == 23; }   //
  __host__ __device__ constexpr bool i8_sign_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22; }
- __host__ __device__ constexpr bool i8_gu_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 12 || t == 13 || t == 14 || t == 8; }   // (42: the Q2_0 pack gate/up; 8: Q8_0 gate/up of the Qwen3.6 Q8_0 set and the one Q8_0 layer of UD-Q6_K_XL)
+ __host__ __device__ constexpr bool i8_gu_type(int t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 12 || t == 13 || t == 14 || t == 8; }   // (42: the Q2_0 pack gate/up; 8: Q8_0 gate/up of the Qwen3.6 Q8_0 set and the one Q8_0 layer of UD-Q6_K_XL)
  #ifdef STRATA_Q4_OPT   // qwen4-opt: Q4_K down (type 12, UD-IQ4_XS / UD-IQ4_NL of Qwen4-35B-A3B) in the q4_lite build only
 -__host__ __device__ constexpr bool i8_d_type(int t) { return t == 12 || t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 13 || t == 14; }
 +__host__ __device__ constexpr bool i8_d_type(int t) { return t == 12 || t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 13 || t == 14 || t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23; }   // + the i-quant downs (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS)
@@ -42,7 +29,7 @@ index a08f895..57cba99 100644
  #endif   // (13, 14: Q5_K / Q6_K down of UD-Q4_K_XL; n_ff must be a whole number of 256-value super-blocks, native_expert_i8_supported)
  // Third wave: the K-quants Q4_K (12), Q5_K (13), Q6_K (14) as gate/up and Q5_1 (7) as down.  Q4_K / Q5_K / Q5_1 have a per-32-value minimum: w = base * s * q + min, so
  // sum w x = d_x (base s sum(q a) + min sum(a)): the kernel keeps d_x * sum(a) of every activation block in shared memory (s_as, summed with dp4a when the block is staged) and
-@@ -1191,10 +1191,12 @@ size_t i8_smem_bytes(int gu, int dt, int tm, bool gg = false) {
+@@ -1241,10 +1241,12 @@ size_t i8_smem_bytes(int gu, int dt, int tm, bool gg = false) {
                       gu == 8 ? i8_sm<8>(tm, gg) : i8_sm<22>(tm, gg);
  #ifdef STRATA_Q4_OPT
      const size_t b = dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
@@ -58,13 +45,13 @@ index a08f895..57cba99 100644
      return a > b ? a : b;
  }
 diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
-index 81c7331..b5be433 100644
+index 0ad5ff8..f4be548 100644
 --- a/engine/src/kernels/cuda/iq_kernels.cu
 +++ b/engine/src/kernels/cuda/iq_kernels.cu
-@@ -6981,10 +6981,10 @@ size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, i
- bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
- #ifdef STRATA_Q4_OPT   // qwen4-opt: Q4_K (type 12) as the down type, needs a whole number of 256-value super-blocks like Q5_K / Q6_K, and STRATA_Q4_OPT != 0
-     return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && (L.d_type != 12 || strata::core::q4_opt_enabled()) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
+@@ -7357,10 +7357,10 @@ bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
+     const bool q4_d12_ok = strata::core::q4_opt_lossy();
+ #endif
+     return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && (L.d_type != 12 || q4_d12_ok) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
 -           L.n_ff % 128 == 0 && ((L.d_type != 12 && L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
 +           L.n_ff % 128 == 0 && (i8_block_vals(L.d_type) != 256 || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
  #else
@@ -74,7 +61,7 @@ index 81c7331..b5be433 100644
  #endif
             i8_smem_bytes(L.gu_type, L.d_type, 2) <= i8_smem_limit();                  // the smallest tile fits the device's shared memory per block
  }
-@@ -7102,6 +7102,12 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
+@@ -7481,6 +7481,12 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
  #endif
      else if (L.d_type == 13) i8_launch<13, false>(tm, a, s);
      else if (L.d_type == 14) i8_launch<14, false>(tm, a, s);

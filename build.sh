@@ -11,7 +11,7 @@ VARIANT=${2:?variant required}
 case "$VARIANT" in
   plain)        PATCHES=1; INKLING=1; LOOP=0; DOCKERFILE=Dockerfile.hip; SUFFIX=-hip-gfx1100 ;;
   looped)       PATCHES=2; INKLING=1; LOOP=1; DOCKERFILE=Dockerfile.hip; SUFFIX=-looped-hip-gfx1100 ;;
-  q4lite)       PATCHES=6; INKLING=0; LOOP=0; DOCKERFILE=Dockerfile.hip; SUFFIX=-q4lite-hip-gfx1100 ;;
+  q4lite)       PATCHES=5; INKLING=0; LOOP=0; DOCKERFILE=Dockerfile.hip; SUFFIX=-q4lite-hip-gfx1100 ;;
   *) echo "unknown variant '$VARIANT' (plain | looped | q4lite)" >&2; exit 2 ;;
 esac
 
