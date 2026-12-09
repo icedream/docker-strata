@@ -1,0 +1,795 @@
+From 69af26119b056f31e601b7559f33850c282e5ba8 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Wed, 9 Dec 2026 16:55:25 +0100
+Subject: [PATCH] lora: apply adapters to the QSA q/k/v projections
+
+The carried PR adapts only the projections whose output is the layer's residual write. This adds the
+three input projections of the sparse-attention layers, so an adapter trained on q/k/v/o applies
+whole: coverage is per layer and projection, and the loader validates each against the compiled
+geometry (attn_q is the packed q | gate width). The delta lands on the projection's fp32 output before
+q_norm, k_norm and the q | gate split, in decode, verify and both prefill paths; the fused GDN
+megakernel stays on unless that layer's own output projection is adapted.
+---
+ engine/include/strata/kernels/lora.hpp        | 75 +++++++++++--------
+ engine/src/core/layer.cpp                     | 15 +++-
+ engine/src/core/verify.cpp                    | 15 +++-
+ engine/src/kernels/cuda/lora.cu               | 66 ++++++++--------
+ engine/src/kernels/lora_parity.cpp            | 69 +++++++++--------
+ engine/src/prefill/lora_lm_prefill_parity.cpp | 20 +++--
+ engine/src/prefill/prefill.cpp                | 17 +++--
+ engine/src/program/generate.cpp               | 67 +++++++++++------
+ 8 files changed, 213 insertions(+), 131 deletions(-)
+
+diff --git a/engine/include/strata/kernels/lora.hpp b/engine/include/strata/kernels/lora.hpp
+index 0091192..7b33149 100644
+--- a/engine/include/strata/kernels/lora.hpp
++++ b/engine/include/strata/kernels/lora.hpp
+@@ -1,22 +1,29 @@
+-// include/strata/kernels/lora.hpp - a LoRA adapter on the mixer's output projections: the engine's side of
+-// llama.cpp's `llama_adapter_lora` (`--lora` / `--lora-scaled`), for the two projections whose input is the
+-// mixer's output and whose output is the layer's residual write:
++// include/strata/kernels/lora.hpp - LoRA adapter support on the mixers' projections: the engine's side of
++// llama.cpp's `llama_adapter_lora` (`--lora` / `--lora-scaled`).  One slot per projection the engine adapts,
++// `LoraProj` below; a QSA (full-attention) layer can be adapted on any subset of its four, a GDN layer only
++// has `LoraProj::out`:
+ //
+-//   GDN layers:  ssm_out.weight       (ssm_value_dim -> n_embd)
+-//   QSA layers:  attn_output.weight   (n_head * head_dim -> n_embd)
++//   GDN layers:  LoraProj::out  is ssm_out.weight        (ssm_value_dim -> n_embd)
++//   QSA layers:  LoraProj::out  is attn_output.weight   (n_head * head_dim -> n_embd)
++//                LoraProj::q    is attn_q.weight        (n_embd -> 2 * n_head * head_dim, q | gate per head
++//                                                              - one packed tensor in the GGUF, llama.cpp's graph
++//                                                              does its build_lora_mm on the packed output)
++//                LoraProj::k    is attn_k.weight        (n_embd -> n_head_kv * head_dim)
++//                LoraProj::v    is attn_v.weight        (n_embd -> n_head_kv * head_dim)
+ //
+-// For layer l with an adapter there, the projection's output y = W x becomes
++// For a covered projection the output y = W x becomes
+ //
+ //   y <- y + s B (A x)        A = lora_a (rank x n_in), B = lora_b (n_out x rank), s = scale * alpha / rank
+ //
+-// exactly llama.cpp's `llm_build_lora_mm` (alpha 0: s = scale).  Several files are summed: their ranks are stacked,
+-// each B already multiplied by its own s.  A and B stay fp32 on every device that runs the layer (tens of MB), the
+-// products are fp32.  Off unless an adapter is loaded; a loaded one is switched per request through a device flag,
+-// so the captured graphs are the same either way.  With the flag off the projection's output is untouched: the
+-// result is bit-identical to the engine without an adapter.  The MTP draft layer never has one (it drafts; the
+-// verified tokens are the adapted model's).
++// exactly llama.cpp's `llm_build_lora_mm` (alpha 0: s = scale).  Several files are summed per layer AND per
++// projection: their ranks are stacked, each B already multiplied by its own s.  A and B stay fp32 on every
++// device that runs the layer (tens of MB), the products are fp32.  Off unless an adapter is loaded; a loaded
++// one is switched per request through a device flag, so the captured graphs are the same either way.  With
++// the flag off the projection's output is untouched: the result is bit-identical to the engine without an
++// adapter.  The MTP draft layer never has one (it drafts; the verified tokens are the adapted model's).
+ #pragma once
+ 
++#include <array>
+ #include <cstdint>
+ #include <string>
+ #include <utility>
+@@ -24,14 +31,19 @@
+ 
+ namespace strata::kernels {
+ 
+-/// One layer's adapter as the loader builds it (host): `a` rank x n_in, `b` n_out x rank, B already scaled.
++/// The projections a layer can have an adapter on (`out` is the layer's residual write: ssm_out on a GDN
++/// layer, attn_output on a QSA layer).  Values run 0..kLoraProjs - 1.
++enum class LoraProj : int { out = 0, q = 1, k = 2, v = 3 };
++constexpr int kLoraProjs = 4;
++
++/// One layer's one projection as the loader builds it (host): `a` rank x n_in, `b` n_out x rank, B already scaled.
+ struct LoraLayerHost {
+     int64_t rank = 0, n_in = 0, n_out = 0;
+     std::vector<float> a, b;
+     bool stack(int64_t in, int64_t out, int64_t r, float s, const std::vector<float>& add_a, const std::vector<float>& add_b);
+ };
+ 
+-/// Largest summed rank of one layer (a block holds a chunk of tokens' A x in shared memory).
++/// Largest summed rank of one (layer, projection) (a block holds a chunk of tokens' A x in shared memory).
+ constexpr int64_t kLoraMaxRank = 512;
+ /// Tokens a call may pass while its stream is being captured (the decode and verify windows); a longer call (the
+ /// prompt path, eager) uses a scratch grown on demand.
+@@ -56,19 +68,22 @@ inline bool LoraLayerHost::stack(int64_t in, int64_t out, int64_t r, float s,
+ 
+ struct Lora {
+     bool loaded = false;
+-    int64_t rank_max = 0;          ///< the largest summed rank of any layer
+-    std::vector<bool> adapted;     ///< per layer: an adapter on its output projection
+-    /// Layer l's output projection is followed by the adapter.  Decided at load time, never per request: it adds
++    int64_t rank_max = 0;          ///< the largest summed rank of any covered projection
++    std::vector<bool> adapted;     ///< per layer and projection: [layer * kLoraProjs + (int) proj]
++    /// Layer l's projection `p` is followed by the adapter.  Decided at load time, never per request: it adds
+     /// kernels to the graphs, so the graphs depend on it.
+-    bool covers(int64_t l) const { return loaded && l >= 0 && l < (int64_t) adapted.size() && adapted[(size_t) l]; }
++    bool covers(int64_t l, LoraProj p) const {
++        const int64_t i = l * kLoraProjs + (int64_t) p;
++        return loaded && l >= 0 && (int64_t) adapted.size() >= i + kLoraProjs && adapted[(size_t) i];
++    }
+ };
+ 
+ /// The loaded adapter (empty until `lora_upload`).
+ const Lora& lora();
+ 
+-/// Upload the adapter built by the loader (`layers` has n_layers entries; rank 0 = none there).  Starts ON.  Once,
+-/// before any graph is captured (the graphs hold the tables' addresses).
+-bool lora_upload(const std::vector<LoraLayerHost>& layers, std::string& err);
++/// Upload the adapter built by the loader (`layers[l][p]`, one entry per layer and projection; rank 0 = none
++/// there).  Starts ON.  Once, before any graph is captured (the graphs hold the tables' addresses).
++bool lora_upload(const std::vector<std::array<LoraLayerHost, kLoraProjs>>& layers, std::string& err);
+ 
+ /// A layer split: put the loaded adapter's tables on the CURRENT device too (lora_apply uses the tables of the
+ /// device it runs on).  No-op without an adapter or when this device has them already.
+@@ -82,15 +97,15 @@ bool lora_enabled();
+ /// Device bytes of the tables on one device (the VRAM a layer split's stage pays for them).
+ uint64_t lora_device_bytes();
+ /// The same for tables the loader built, before anything is uploaded (a layer split's VRAM estimate).
+-uint64_t lora_device_bytes(const std::vector<LoraLayerHost>& layers);
++uint64_t lora_device_bytes(const std::vector<std::array<LoraLayerHost, kLoraProjs>>& layers);
+ 
+-/// y[t * ldy + o] += s B (A x[t * ldx + :]) for t < n, o < n_out, gated by the device flag (off: nothing written).
+-/// No-op for a layer the adapter does not cover.  ldx / ldy 0 = dense rows.  Capturable for n <= kLoraCaptureTokens
+-/// (two kernels per 8 tokens through the layer's own scratch, the second a programmatic dependent launch where
+-/// the device has it; no host sync); a longer eager call runs two tiled
+-/// products through a per-stream scratch grown on demand.
+-void lora_apply(int64_t layer, const float* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream);
+-/// The same with x as FP16 bits (the prompt path's gated attention, `attn_h`).
+-void lora_apply_f16(int64_t layer, const uint16_t* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream);
++/// y[t * ldy + o] += s B (A x[t * ldx + :]) for the projection `p` of layer `l`, t < n, o < n_out, gated by the
++/// device flag (off: nothing written).  No-op for a projection the adapter does not cover.  ldx / ldy 0 = dense
++/// rows.  Capturable for n <= kLoraCaptureTokens (two kernels per 8 tokens through the layer's own scratch, the
++/// second a programmatic dependent launch where the device has it; no host sync); a longer eager call runs two
++/// tiled products through a per-stream scratch grown on demand.
++void lora_apply(int64_t layer, LoraProj proj, const float* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream);
++/// The same with x as FP16 bits (the prompt path's projections, `mixed_h`).
++void lora_apply_f16(int64_t layer, LoraProj proj, const uint16_t* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream);
+ 
+ }  // namespace strata::kernels
+diff --git a/engine/src/core/layer.cpp b/engine/src/core/layer.cpp
+index 1a3e533..2db42d0 100644
+--- a/engine/src/core/layer.cpp
++++ b/engine/src/core/layer.cpp
+@@ -384,7 +384,7 @@ st_begin(layer, 15, stream);
+     }
+     }    if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,                        v.name("ssm_out.weight"), stream, err, b.y)) return false;
+     // --lora: out += s B (A y), the adapter on this projection
+-    try { strata::kernels::lora_apply(layer, b.y, 0, 1, out, 0, stream); }
++    try { strata::kernels::lora_apply(layer, strata::kernels::LoraProj::out, b.y, 0, 1, out, 0, stream); }
+     catch (const std::exception& error) { err = v.name("lora") + ": " + error.what(); return false; }
+        st_end(layer, 15, stream);    return true;}
+ // ================================ the MoE block ================================
+@@ -1237,7 +1237,12 @@ SForm f_k, f_v, f_o, f_q;    if (!sform_of(*w_attnk, f_k, v.name("attn_k.weight"
+ // artifact, but the dispatch is here for the same reason it is in `gdn_layer`: the pack decides per tensor,
+ // and "it happens to be uniform here" is the assumption that was wrong for `attn_q`.
+ if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_k.weight"), stream, err, x)) return false;
+-    if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;    dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);
++try { strata::kernels::lora_apply(layer, strata::kernels::LoraProj::k, x, 0, 1, b.kcur, 0, stream); }
++    catch (const std::exception& error) { err = v.name("lora") + ": " + error.what(); return false; }
++    if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;
++    // --lora: vcur += s B (A x), into what the cache stores
++    try { strata::kernels::lora_apply(layer, strata::kernels::LoraProj::v, x, 0, 1, b.vcur, 0, stream); }
++    catch (const std::exception& error) { err = v.name("lora") + ": " + error.what(); return false; }    dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);
+     if (!normalize_rotate(b.kcur, w_kn, (int) g.n_head_kv, (int) g.head_dim)) return false;
+ // ---- 5. into the cache, and the indexer's append (which pools AND rotates on a block completion).
+ // EVERY ENTRY POINT FROM HERE ON IS THE CAPTURABLE ONE: the per-token counts come from `st.step` and every
+@@ -1277,6 +1282,10 @@ if (st.kv_q4) {
+ // S4 code plane with a Q8_0 activation.  Both are "a quantized activation", both produce a plausible
+ // vector, and the difference is 0.6-1.4%.
+ if (!gemv_quantized(*w_attnq, p_q, f_q, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g.n_head * 2 * g.head_dim,                        v.name("attn_q.weight"), stream, err, x, w_attnv->native_data && w_attnq->native_data)) return false;
++    // --lora: q_full += s B (A x) on the whole q | gate projection output, before the split below (llama.cpp's
++    // build_lora_mm on the packed attn_q output, gate halves included)
++    try { strata::kernels::lora_apply(layer, strata::kernels::LoraProj::q, x, 0, 1, b.q_full, 0, stream); }
++    catch (const std::exception& error) { err = v.name("lora") + ": " + error.what(); return false; }
+ // `per_head[:, :head_dim]` - the FIRST half of each head's 2*head_dim block, copied out contiguously so
+ // the norm and the rotation see whole rows.  A 2-D copy is a memcpy node, which captures (`pinned_capture`
+ // case A) and needs no kernel.
+@@ -1346,7 +1355,7 @@ try {
+                     g.n_head * g.head_dim, g.n_embd, f_o, stream);
+ }
+ // --lora: out += s B (A attn32)
+-try { strata::kernels::lora_apply(layer, b.attn32, 0, 1, out, 0, stream); }
++try { strata::kernels::lora_apply(layer, strata::kernels::LoraProj::out, b.attn32, 0, 1, out, 0, stream); }
+ catch (const std::exception& error) { err = v.name("lora") + ": " + error.what(); return false; }    return true;}
+ // ================================ THE DOORBELL ================================
+ namespace {}
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index e063452..47f1020 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -2271,7 +2271,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                                     next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !self_commit &&
+ #endif
+                                     tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
+-                                    wout->native_type == 8 && !strata::kernels::lora().loaded;   // the fused kernel has no LoRA add
++                                    wout->native_type == 8 && !strata::kernels::lora().covers(l, strata::kernels::LoraProj::out);   // the fused kernel has no LoRA add, so only a covered GDN output turns it off
+                 if (use_mk) {
+                     mk_in_graph_ = true;
+                     strata::kernels::MkGdnArgs mka;
+@@ -2545,7 +2545,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #ifdef STRATA_WITH_LOOP
+                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
+ #endif
+-                strata::kernels::lora_apply(l, y_ + (size_t) tb * ZV, ZV, n, bo_ + tb * N, N, cs);   // --lora
++                strata::kernels::lora_apply(l, strata::kernels::LoraProj::out, y_ + (size_t) tb * ZV, ZV, n, bo_ + tb * N, N, cs);   // --lora
+                 }
+             } else {
+                 // ======================= QSA =======================
+@@ -2614,6 +2614,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     fork(0);
+                     native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
+                                 (int) (NH * 2 * HD), n, df_side_[0]);
++                    // --lora: the whole q | gate projection output, before the split / norm below
++                    strata::kernels::lora_apply(l, strata::kernels::LoraProj::q, xm, N, n, qfull_ + tb * NH * 2 * HD,
++                                               NH * 2 * HD, df_side_[0]);
+                     copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
+                                       df_side_[0]);
+                     norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
+@@ -2879,6 +2882,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                                                                    qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
+                     else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
+                                      (int) (NH * 2 * HD), n, ns);
++                    // --lora: the whole q | gate projection output, before the split / norm below
++                    strata::kernels::lora_apply(l, strata::kernels::LoraProj::q, xm, N, n, qfull_ + tb * NH * 2 * HD,
++                                               NH * 2 * HD, ns);
+ #ifdef STRATA_WITH_LOOP
+                     if (has_qsa_l)
+                         loop_lora_add(xm, (int) N, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD), pass, l,
+@@ -2935,6 +2941,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 stamp(l, 7, grp);
+                 mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                 mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
++                // --lora: k and v out of the projections, before the k norm / the rotations (the loop add's spots)
++                strata::kernels::lora_apply(l, strata::kernels::LoraProj::k, xm, N, n, kcur_ + tb * NKV * HD, NKV * HD, cs);
++                strata::kernels::lora_apply(l, strata::kernels::LoraProj::v, xm, N, n, vcur_ + tb * NKV * HD, NKV * HD, cs);
+ #ifdef STRATA_WITH_LOOP
+                 if (has_qsa_l) {
+                     loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
+@@ -3268,7 +3277,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
+                                   pass, l, LoopTarget::kQsaO, n, cs);
+ #endif
+-                strata::kernels::lora_apply(l, attn32_ + tb * NH * HD, NH * HD, n, bo_ + tb * N, N, cs);   // --lora
++                strata::kernels::lora_apply(l, strata::kernels::LoraProj::out, attn32_ + tb * NH * HD, NH * HD, n, bo_ + tb * N, N, cs);   // --lora
+             }
+         } catch (const std::exception& e) {
+             err = "verify layer " + std::to_string(l) + ": " + e.what();
+diff --git a/engine/src/kernels/cuda/lora.cu b/engine/src/kernels/cuda/lora.cu
+index a41bd6b..b9a9554 100644
+--- a/engine/src/kernels/cuda/lora.cu
++++ b/engine/src/kernels/cuda/lora.cu
+@@ -29,9 +29,9 @@ constexpr int kMaxSplits = 32, kSplitBlocks = 512;   // the tiled A x: K split u
+ Lora g_lora;
+ bool g_on_host = false;
+ constexpr int kDevices = 64;
+-// a: rank x n_in, bt: rank x n_out (B transposed), h: the small path's A x (SMALL_N x rank).  h is per layer: two
+-// streams of one device never run the same layer at once, but a layer split with both stages on one card reads a
+-// prompt on two streams at once, on different layers.
++// a: rank x n_in, bt: rank x n_out (B transposed), h: the small path's A x (SMALL_N x rank).  h is per covered
++// projection of one layer: two streams of one device never run the same layer at once, but a layer split with
++// both stages on one card reads a prompt on two streams at once, on different layers.
+ struct LayerDev { float* a = nullptr; float* bt = nullptr; float* h = nullptr; };
+ struct Scratch { float* h = nullptr; int64_t tokens = 0; };   // the tiled path's A x, T x rank_max
+ struct DevTables {
+@@ -280,12 +280,13 @@ bool capturing(cudaStream_t s) {
+ }
+ 
+ template <typename XT>
+-void apply(int64_t layer, const XT* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream) {
+-    if (!g_lora.covers(layer) || n < 1) return;
++void apply(int64_t layer, LoraProj proj, const XT* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream) {
++    if (!g_lora.covers(layer, proj) || n < 1) return;
++    const int64_t lidx = layer * kLoraProjs + (int64_t) proj;
+     DevTables& t = g_dev[cur_device()];
+     if (!t.ready()) throw std::runtime_error("lora_apply: the adapter is not on this device (lora_replicate)");
+-    const LayerHost& h = g_host[(size_t) layer];
+-    const LayerDev& d = t.layers[(size_t) layer];
++    const LayerHost& h = g_host[(size_t) lidx];
++    const LayerDev& d = t.layers[(size_t) lidx];
+     const cudaStream_t s = (cudaStream_t) stream;
+     if (ldx == 0) ldx = h.n_in;
+     if (ldy == 0) ldy = h.n_out;
+@@ -347,28 +348,30 @@ void apply(int64_t layer, const XT* x, int64_t ldx, int64_t n, float* y, int64_t
+ 
+ const Lora& lora() { return g_lora; }
+ 
+-bool lora_upload(const std::vector<LoraLayerHost>& layers, std::string& err) {
++bool lora_upload(const std::vector<std::array<LoraLayerHost, kLoraProjs>>& layers, std::string& err) {
+     if (g_lora.loaded) { err = "lora: an adapter is already loaded"; return false; }
+-    g_host.assign(layers.size(), LayerHost{});
++    g_host.assign(layers.size() * kLoraProjs, LayerHost{});
+     Lora l;
+-    l.adapted.assign(layers.size(), false);
++    l.adapted.assign(layers.size() * kLoraProjs, false);
+     for (size_t i = 0; i < layers.size(); ++i) {
+-        const LoraLayerHost& src = layers[i];
+-        if (src.rank == 0) continue;
+-        if (src.rank < 0 || src.rank > kLoraMaxRank || src.n_in < 1 || src.n_out < 1 ||
+-            src.a.size() != (size_t) (src.rank * src.n_in) || src.b.size() != (size_t) (src.n_out * src.rank)) {
+-            err = "lora: bad tables for layer " + std::to_string(i);
+-            g_host.clear();
+-            return false;
++        for (int p = 0; p < kLoraProjs; ++p) {
++            const LoraLayerHost& src = layers[i][(size_t) p];
++            if (src.rank == 0) continue;
++            if (src.rank < 0 || src.rank > kLoraMaxRank || src.n_in < 1 || src.n_out < 1 ||
++                src.a.size() != (size_t) (src.rank * src.n_in) || src.b.size() != (size_t) (src.n_out * src.rank)) {
++                err = "lora: bad tables for layer " + std::to_string(i) + ", projection " + std::to_string(p);
++                g_host.clear();
++                return false;
++            }
++            LayerHost& h = g_host[i * kLoraProjs + (size_t) p];
++            h.rank = src.rank; h.n_in = src.n_in; h.n_out = src.n_out;
++            h.a = src.a;
++            h.bt.resize(src.b.size());
++            for (int64_t o = 0; o < src.n_out; ++o)
++                for (int64_t r = 0; r < src.rank; ++r) h.bt[(size_t) (r * src.n_out + o)] = src.b[(size_t) (o * src.rank + r)];
++            l.adapted[i * kLoraProjs + (size_t) p] = true;
++            l.rank_max = std::max(l.rank_max, src.rank);
+         }
+-        LayerHost& h = g_host[i];
+-        h.rank = src.rank; h.n_in = src.n_in; h.n_out = src.n_out;
+-        h.a = src.a;
+-        h.bt.resize(src.b.size());
+-        for (int64_t o = 0; o < src.n_out; ++o)
+-            for (int64_t r = 0; r < src.rank; ++r) h.bt[(size_t) (r * src.n_out + o)] = src.b[(size_t) (o * src.rank + r)];
+-        l.adapted[i] = true;
+-        l.rank_max = std::max(l.rank_max, src.rank);
+     }
+     if (l.rank_max == 0) { err = "lora: the adapter covers no layer"; g_host.clear(); return false; }
+     g_on_host = true;
+@@ -397,9 +400,10 @@ void lora_set_enabled(bool on) {
+ 
+ bool lora_enabled() { return g_lora.loaded && g_on_host; }
+ 
+-uint64_t lora_device_bytes(const std::vector<LoraLayerHost>& layers) {
++uint64_t lora_device_bytes(const std::vector<std::array<LoraLayerHost, kLoraProjs>>& layers) {
+     uint64_t b = sizeof(int);
+-    for (const LoraLayerHost& l : layers) b += (uint64_t) (l.a.size() + l.b.size() + SMALL_N * l.rank) * sizeof(float);
++    for (const auto& l : layers)
++        for (const LoraLayerHost& p : l) b += (uint64_t) (p.a.size() + p.b.size() + SMALL_N * p.rank) * sizeof(float);
+     return b;
+ }
+ 
+@@ -409,12 +413,12 @@ uint64_t lora_device_bytes() {
+     return b;
+ }
+ 
+-void lora_apply(int64_t layer, const float* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream) {
+-    apply<float>(layer, x, ldx, n, y, ldy, stream);
++void lora_apply(int64_t layer, LoraProj proj, const float* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream) {
++    apply<float>(layer, proj, x, ldx, n, y, ldy, stream);
+ }
+ 
+-void lora_apply_f16(int64_t layer, const uint16_t* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream) {
+-    apply<uint16_t>(layer, x, ldx, n, y, ldy, stream);
++void lora_apply_f16(int64_t layer, LoraProj proj, const uint16_t* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream) {
++    apply<uint16_t>(layer, proj, x, ldx, n, y, ldy, stream);
+ }
+ 
+ }  // namespace strata::kernels
+diff --git a/engine/src/kernels/lora_parity.cpp b/engine/src/kernels/lora_parity.cpp
+index 8cbc4d7..fed615b 100644
+--- a/engine/src/kernels/lora_parity.cpp
++++ b/engine/src/kernels/lora_parity.cpp
+@@ -3,7 +3,8 @@
+ //   2. the same for 300 tokens (the prompt path's tiled products), fp32 and FP16 activations.
+ //   3. switched off: y BITWISE unchanged, eager and replayed from a graph captured while on (the flag is read on
+ //      the device); switched on again, the same graph adds the adapter again.
+-//   4. a layer without an adapter is untouched; a captured call of more than kLoraCaptureTokens tokens throws.
++//   4. a (layer, projection) without an adapter is untouched; a captured call of more than kLoraCaptureTokens
++//      tokens throws.  The per-projection coverage: layers are adapted on different `LoraProj` slots.
+ 
+ #include "strata/kernels/lora.hpp"
+ #include "strata/kernels/f16_bits.hpp"
+@@ -73,15 +74,15 @@ int main() {
+     std::mt19937 rng(4321), rng2(8765);
+     std::normal_distribution<float> nd(0.0f, 1.0f);
+ 
+-    std::vector<k::LoraLayerHost> layers((size_t) L);
+-    k::LoraLayerHost& h = layers[(size_t) kAdaptedLayer];
++    std::vector<std::array<k::LoraLayerHost, k::kLoraProjs>> layers((size_t) L);
++    k::LoraLayerHost& h = layers[(size_t) kAdaptedLayer][(size_t) k::LoraProj::out];
+     h.rank = R; h.n_in = NIN; h.n_out = NOUT;
+     h.a.resize((size_t) (R * NIN));
+     h.b.resize((size_t) (NOUT * R));
+     for (float& v : h.a) v = nd(rng) * 0.02f;
+     for (float& v : h.b) v = nd(rng) * 0.05f * kScale;   // the loader folds the scale into B
+-    layers[5] = h;                                       // a second adapted layer (5), kOff stays empty
+-    k::LoraLayerHost& hw = layers[(size_t) kWideRankLayer];
++    layers[5][(size_t) k::LoraProj::out] = h;            // a second adapted layer (5), kOff stays empty
++    k::LoraLayerHost& hw = layers[(size_t) kWideRankLayer][(size_t) k::LoraProj::q];   // adapted on q, not out
+     hw.rank = RW; hw.n_in = NIN; hw.n_out = NOUT;
+     hw.a.resize((size_t) (RW * NIN));
+     hw.b.resize((size_t) (NOUT * RW));
+@@ -94,13 +95,16 @@ int main() {
+     for (float& v : b2) v = nd(rng2) * 0.05f;
+     const float s1 = (float) (kScale1 * kAlpha1 / (double) R1);
+     const float s2 = (float) (kScale2 * kAlpha2 / (double) R2);
+-    const bool stacked_ok = layers[(size_t) kStackedLayer].stack(NIN, NOUT, R1, s1, a1, b1) &&
+-                            layers[(size_t) kStackedLayer].stack(NIN, NOUT, R2, s2, a2, b2);
++    const bool stacked_ok = layers[(size_t) kStackedLayer][(size_t) k::LoraProj::v].stack(NIN, NOUT, R1, s1, a1, b1) &&
++                            layers[(size_t) kStackedLayer][(size_t) k::LoraProj::v].stack(NIN, NOUT, R2, s2, a2, b2);
+     std::string err;
+     if (!k::lora_upload(layers, err)) { std::fprintf(stderr, "lora_upload: %s\n", err.c_str()); return 2; }
+-    check(k::lora().covers(kAdaptedLayer) && k::lora().covers(5) && k::lora().covers(kWideRankLayer) &&
+-              k::lora().covers(kStackedLayer) && !k::lora().covers(kUnadaptedLayer) && !k::lora().covers(L),
+-          "covers(): adapted layers only");
++    check(k::lora().covers(kAdaptedLayer, k::LoraProj::out) && k::lora().covers(5, k::LoraProj::out) &&
++              k::lora().covers(kWideRankLayer, k::LoraProj::q) && k::lora().covers(kStackedLayer, k::LoraProj::v) &&
++              !k::lora().covers(kUnadaptedLayer, k::LoraProj::out) && !k::lora().covers(kUnadaptedLayer, k::LoraProj::v) &&
++              !k::lora().covers(kAdaptedLayer, k::LoraProj::q) && !k::lora().covers(kStackedLayer, k::LoraProj::out) &&
++              !k::lora().covers(L, k::LoraProj::out),
++          "covers(): adapted (layer, projection) pairs only");
+     check(k::lora_enabled(), "starts on");
+ 
+     constexpr int64_t TMAX = 300;
+@@ -161,8 +165,8 @@ int main() {
+     for (const int64_t n : {1, 3, 8, 300}) {
+         for (const bool f16 : {false, true}) {
+             up(dy, y0);
+-            if (f16) k::lora_apply_f16(kAdaptedLayer, dx16, LDX, n, dy, LDY, nullptr);
+-            else k::lora_apply(kAdaptedLayer, dx, LDX, n, dy, LDY, nullptr);
++            if (f16) k::lora_apply_f16(kAdaptedLayer, k::LoraProj::out, dx16, LDX, n, dy, LDY, nullptr);
++            else k::lora_apply(kAdaptedLayer, k::LoraProj::out, dx, LDX, n, dy, LDY, nullptr);
+             ck(cudaDeviceSynchronize(), "apply");
+             const double e = rel_err(down(dy, y0.size()), reference(n, f16), n, NOUT, LDY);
+             char what[96];
+@@ -172,7 +176,7 @@ int main() {
+     }
+     {   // the padding columns past n_out are never written
+         up(dy, y0);
+-        k::lora_apply(kAdaptedLayer, dx, LDX, 300, dy, LDY, nullptr);
++        k::lora_apply(kAdaptedLayer, k::LoraProj::out, dx, LDX, 300, dy, LDY, nullptr);
+         const std::vector<float> got = down(dy, y0.size());
+         bool pad_ok = true;
+         for (int64_t t = 0; t < 300; ++t)
+@@ -186,7 +190,7 @@ int main() {
+     cudaGraph_t graph = nullptr;
+     cudaGraphExec_t exec = nullptr;
+     ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "begin capture");
+-    k::lora_apply(kAdaptedLayer, dx, LDX, 8, dy, LDY, s);
++    k::lora_apply(kAdaptedLayer, k::LoraProj::out, dx, LDX, 8, dy, LDY, s);
+     ck(cudaStreamEndCapture(s, &graph), "end capture");
+     ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+ 
+@@ -194,8 +198,8 @@ int main() {
+     check(!k::lora_enabled(), "lora_set_enabled(false)");
+     for (const int64_t n : {1, 8, 300}) {
+         up(dy, y0);
+-        k::lora_apply(kAdaptedLayer, dx, LDX, n, dy, LDY, nullptr);
+-        k::lora_apply_f16(kAdaptedLayer, dx16, LDX, n, dy, LDY, nullptr);
++        k::lora_apply(kAdaptedLayer, k::LoraProj::out, dx, LDX, n, dy, LDY, nullptr);
++        k::lora_apply_f16(kAdaptedLayer, k::LoraProj::out, dx16, LDX, n, dy, LDY, nullptr);
+         ck(cudaDeviceSynchronize(), "apply off");
+         char what[96];
+         std::snprintf(what, sizeof what, "off, %3lld tokens: y bitwise unchanged", (long long) n);
+@@ -217,9 +221,9 @@ int main() {
+         ck(cudaEventCreate(&e0), "event");
+         ck(cudaEventCreate(&e1), "event");
+         for (const int64_t n : {1, 4, 8, 300}) {
+-            for (int i = 0; i < 20; ++i) k::lora_apply(kAdaptedLayer, dx, LDX, n, dy, LDY, s);
++            for (int i = 0; i < 20; ++i) k::lora_apply(kAdaptedLayer, k::LoraProj::out, dx, LDX, n, dy, LDY, s);
+             ck(cudaEventRecord(e0, s), "record");
+-            for (int i = 0; i < 500; ++i) k::lora_apply(kAdaptedLayer, dx, LDX, n, dy, LDY, s);
++            for (int i = 0; i < 500; ++i) k::lora_apply(kAdaptedLayer, k::LoraProj::out, dx, LDX, n, dy, LDY, s);
+             ck(cudaEventRecord(e1, s), "record");
+             ck(cudaEventSynchronize(e1), "timing");
+             float ms = 0.0f;
+@@ -232,7 +236,7 @@ int main() {
+             cudaGraph_t gg = nullptr;
+             cudaGraphExec_t ge = nullptr;
+             ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture 48");
+-            for (int l = 0; l < 48; ++l) k::lora_apply(l % 2 ? 5 : kAdaptedLayer, dx, LDX, n, dy, LDY, s);
++            for (int l = 0; l < 48; ++l) k::lora_apply(l % 2 ? 5 : kAdaptedLayer, k::LoraProj::out, dx, LDX, n, dy, LDY, s);
+             ck(cudaStreamEndCapture(s, &gg), "end 48");
+             ck(cudaGraphInstantiate(&ge, gg, 0), "instantiate 48");
+             for (int i = 0; i < 10; ++i) ck(cudaGraphLaunch(ge, s), "launch 48");
+@@ -248,9 +252,9 @@ int main() {
+             (void) cudaGraphDestroy(gg);
+         }
+         for (const int64_t n : {1, 8, 300}) {
+-            for (int i = 0; i < 20; ++i) k::lora_apply(kWideRankLayer, dx, LDX, n, dy, LDY, s);
++            for (int i = 0; i < 20; ++i) k::lora_apply(kWideRankLayer, k::LoraProj::q, dx, LDX, n, dy, LDY, s);
+             ck(cudaEventRecord(e0, s), "record");
+-            for (int i = 0; i < 500; ++i) k::lora_apply(kWideRankLayer, dx, LDX, n, dy, LDY, s);
++            for (int i = 0; i < 500; ++i) k::lora_apply(kWideRankLayer, k::LoraProj::q, dx, LDX, n, dy, LDY, s);
+             ck(cudaEventRecord(e1, s), "record");
+             ck(cudaEventSynchronize(e1), "timing wide");
+             float ms = 0.0f;
+@@ -264,26 +268,29 @@ int main() {
+ 
+     std::printf("4. edges\n");
+     up(dy, y0);
+-    k::lora_apply(kUnadaptedLayer, dx, LDX, 8, dy, LDY, nullptr);
+-    k::lora_apply(kUnadaptedLayer, dx, LDX, 300, dy, LDY, nullptr);
++    k::lora_apply(kUnadaptedLayer, k::LoraProj::out, dx, LDX, 8, dy, LDY, nullptr);
++    k::lora_apply(kUnadaptedLayer, k::LoraProj::v, dx, LDX, 300, dy, LDY, nullptr);
++    k::lora_apply(kStackedLayer, k::LoraProj::k, dx, LDX, 8, dy, LDY, nullptr);   // covered on v only
+     ck(cudaDeviceSynchronize(), "apply unadapted");
+-    check(std::memcmp(down(dy, y0.size()).data(), y0.data(), y0.size() * sizeof(float)) == 0, "a layer without an adapter: untouched");
++    check(std::memcmp(down(dy, y0.size()).data(), y0.data(), y0.size() * sizeof(float)) == 0,
++          "a (layer, projection) without an adapter: untouched");
+     bool threw = false;
+     ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "begin capture 2");
+-    try { k::lora_apply(kAdaptedLayer, dx, LDX, k::kLoraCaptureTokens + 1, dy, LDY, s); } catch (const std::runtime_error&) { threw = true; }
++    try { k::lora_apply(kAdaptedLayer, k::LoraProj::out, dx, LDX, k::kLoraCaptureTokens + 1, dy, LDY, s); } catch (const std::runtime_error&) { threw = true; }
+     cudaGraph_t g2 = nullptr;
+     (void) cudaStreamEndCapture(s, &g2);
+     if (g2) (void) cudaGraphDestroy(g2);
+     (void) cudaGetLastError();
+     check(threw, "captured call above kLoraCaptureTokens throws");
+-    check(!layers[(size_t) kStackedLayer].stack(NIN, NOUT, k::kLoraMaxRank, 1.0f, {}, {}), "stack above kLoraMaxRank rejected");
++    check(!layers[(size_t) kStackedLayer][(size_t) k::LoraProj::v].stack(NIN, NOUT, k::kLoraMaxRank, 1.0f, {}, {}),
++          "stack above kLoraMaxRank rejected");
+ 
+     std::printf("5. rank > 64 and stacked adapters\n");
+     for (const int64_t n : {1, 8, 300}) {
+         for (const bool f16 : {false, true}) {
+             up(dy, y0);
+-            if (f16) k::lora_apply_f16(kWideRankLayer, dx16, LDX, n, dy, LDY, nullptr);
+-            else k::lora_apply(kWideRankLayer, dx, LDX, n, dy, LDY, nullptr);
++            if (f16) k::lora_apply_f16(kWideRankLayer, k::LoraProj::q, dx16, LDX, n, dy, LDY, nullptr);
++            else k::lora_apply(kWideRankLayer, k::LoraProj::q, dx, LDX, n, dy, LDY, nullptr);
+             ck(cudaDeviceSynchronize(), "apply wide");
+             const double e = rel_err(down(dy, y0.size()), reference_wide(n, f16), n, NOUT, LDY);
+             char what[96];
+@@ -292,12 +299,12 @@ int main() {
+             check(e < 1e-4, what);
+         }
+     }
+-    check(stacked_ok && layers[(size_t) kStackedLayer].rank == R1 + R2, "stacked rank is r1 + r2");
++    check(stacked_ok && layers[(size_t) kStackedLayer][(size_t) k::LoraProj::v].rank == R1 + R2, "stacked rank is r1 + r2");
+     for (const int64_t n : {1, 8, 300}) {
+         for (const bool f16 : {false, true}) {
+             up(dy, y0);
+-            if (f16) k::lora_apply_f16(kStackedLayer, dx16, LDX, n, dy, LDY, nullptr);
+-            else k::lora_apply(kStackedLayer, dx, LDX, n, dy, LDY, nullptr);
++            if (f16) k::lora_apply_f16(kStackedLayer, k::LoraProj::v, dx16, LDX, n, dy, LDY, nullptr);
++            else k::lora_apply(kStackedLayer, k::LoraProj::v, dx, LDX, n, dy, LDY, nullptr);
+             ck(cudaDeviceSynchronize(), "apply stack");
+             const double e = rel_err(down(dy, y0.size()), reference_stack(n, f16), n, NOUT, LDY);
+             char what[96];
+diff --git a/engine/src/prefill/lora_lm_prefill_parity.cpp b/engine/src/prefill/lora_lm_prefill_parity.cpp
+index 2d6c9b4..336c2a3 100644
+--- a/engine/src/prefill/lora_lm_prefill_parity.cpp
++++ b/engine/src/prefill/lora_lm_prefill_parity.cpp
+@@ -421,17 +421,27 @@ int main() {
+ 
+     std::mt19937 rng(2026);
+     std::normal_distribution<float> nd(0.0f, 1.0f);
+-    std::vector<strata::kernels::LoraLayerHost> lora_layers((size_t) g.n_layers);
++    std::vector<std::array<strata::kernels::LoraLayerHost, strata::kernels::kLoraProjs>> lora_layers((size_t) g.n_layers);
+     constexpr int64_t kRank = 16;
+-    for (int64_t l : {0, 2, 3}) {
+-        auto& h = lora_layers[(size_t) l];
++    auto fill = [&](strata::kernels::LoraLayerHost& h, int64_t n_in, int64_t n_out) {
+         h.rank = kRank;
+-        h.n_in = strata::core::is_qsa_layer(g, l) ? g.n_head * g.head_dim : g.ssm_value_dim;
+-        h.n_out = g.n_embd;
++        h.n_in = n_in;
++        h.n_out = n_out;
+         h.a.resize((size_t) (h.rank * h.n_in));
+         h.b.resize((size_t) (h.n_out * h.rank));
+         for (float& v : h.a) v = nd(rng) * 0.025f;
+         for (float& v : h.b) v = nd(rng) * 0.06f;
++    };
++    for (int64_t l : {0, 2, 3}) {
++        auto& slots = lora_layers[(size_t) l];
++        if (strata::core::is_qsa_layer(g, l)) {   // the QSA layer: all four projections, q the packed q | gate width
++            fill(slots[(size_t) strata::kernels::LoraProj::q], g.n_embd, 2 * g.n_head * g.head_dim);
++            fill(slots[(size_t) strata::kernels::LoraProj::k], g.n_embd, g.n_head_kv * g.head_dim);
++            fill(slots[(size_t) strata::kernels::LoraProj::v], g.n_embd, g.n_head_kv * g.head_dim);
++            fill(slots[(size_t) strata::kernels::LoraProj::out], g.n_head * g.head_dim, g.n_embd);
++        } else {
++            fill(slots[(size_t) strata::kernels::LoraProj::out], g.ssm_value_dim, g.n_embd);
++        }
+     }
+     if (!strata::kernels::lora_upload(lora_layers, err)) {
+         std::fprintf(stderr, "lora_upload: %s\n", err.c_str());
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index 6ddca65..ae449bd 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -5683,11 +5683,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
+ #ifdef STRATA_WITH_LOOP
+                         if (loop_on) strata::kernels::loop_lora_add_f16(m.y_h, (int) (ld_y ? ld_y : ZV), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kGdnOut, (int) T, m.cs);
+-                        strata::kernels::lora_apply_f16(l, m.y_h, ld_y ? ld_y : ZV, T, m.bo, 0, m.cs);   // --lora (y_h: the normalized y)
++                        strata::kernels::lora_apply_f16(l, strata::kernels::LoraProj::out, m.y_h, ld_y ? ld_y : ZV, T, m.bo, 0, m.cs);   // --lora (y_h: the normalized y)
+                     }
+ #else
+                     if (!kva_state_only)
+-                        strata::kernels::lora_apply_f16(l, m.y_h, ld_y ? ld_y : ZV, T, m.bo, 0, m.cs);   // --lora (y_h: the normalized y)
++                        strata::kernels::lora_apply_f16(l, strata::kernels::LoraProj::out, m.y_h, ld_y ? ld_y : ZV, T, m.bo, 0, m.cs);   // --lora (y_h: the normalized y)
+ #endif
+                     ++gdn_index;
+                     if (kva_state_only) {
+@@ -5719,15 +5719,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+                     pt.mark(kPfQsa, cs);
+                     if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
++                    strata::kernels::lora_apply_f16(l, strata::kernels::LoraProj::k, m.mixed_h, 0, T, m.Kc, 0, m.cs);   // --lora
+ #ifdef STRATA_WITH_LOOP
+                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaK, (int) T, m.cs);
+ #endif
+                     if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
++                    strata::kernels::lora_apply_f16(l, strata::kernels::LoraProj::v, m.mixed_h, 0, T, m.Vc, 0, m.cs);   // --lora
+ #ifdef STRATA_WITH_LOOP
+                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Vc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaV, (int) T, m.cs);
+ #endif
+                     // KVA: the query projections have no consumer when only the KV/indexer state advances
+                     if (!kva_state_only && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
++                    if (!kva_state_only)
++                        strata::kernels::lora_apply_f16(l, strata::kernels::LoraProj::q, m.mixed_h, 0, T, m.Qf, 0, m.cs);   // --lora (the whole q | gate output)
+ #ifdef STRATA_WITH_LOOP
+                     if (loop_on && !kva_state_only) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, kQFull, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
+ #endif
+@@ -6075,7 +6079,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+ #ifdef STRATA_WITH_LOOP
+                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
+ #endif
+-                    strata::kernels::lora_apply_f16(l, m.attn_h, ld_a ? ld_a : ZV, T, m.bo, 0, m.cs);   // --lora
++                    strata::kernels::lora_apply_f16(l, strata::kernels::LoraProj::out, m.attn_h, ld_a ? ld_a : ZV, T, m.bo, 0, m.cs);   // --lora
+                     ++qsa_index;
+                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
+                 } else {
+@@ -10194,7 +10198,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
+                         pt.mark(kPfGdnOut, cs);
+                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
+-                        strata::kernels::lora_apply_f16(l, m.y_h, ZV, T, m.bo, 0, cs);
++                        strata::kernels::lora_apply_f16(l, strata::kernels::LoraProj::out, m.y_h, ZV, T, m.bo, 0, cs);
+                         ++gdn_index;
+                     } else if (half == 0) {
+                         // ======================= QSA (run_impl's, without its debug dumps) =======================
+@@ -10209,8 +10213,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+                         if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+                         pt.mark(kPfQsa, cs);
+                         if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
++                        strata::kernels::lora_apply_f16(l, strata::kernels::LoraProj::k, m.mixed_h, 0, T, m.Kc, 0, cs);   // --lora
+                         if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
++                        strata::kernels::lora_apply_f16(l, strata::kernels::LoraProj::v, m.mixed_h, 0, T, m.Vc, 0, cs);   // --lora
+                         if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
++                        strata::kernels::lora_apply_f16(l, strata::kernels::LoraProj::q, m.mixed_h, 0, T, m.Qf, 0, cs);   // --lora (the whole q | gate output)
+                         if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                         if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                         if (qsa_fuse_nr()) {
+@@ -10328,7 +10335,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+                         pt.mark(kPfQsa, cs);
+                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
+-                        strata::kernels::lora_apply_f16(l, m.attn_h, ZV, T, m.bo, 0, cs);
++                        strata::kernels::lora_apply_f16(l, strata::kernels::LoraProj::out, m.attn_h, ZV, T, m.bo, 0, cs);
+                         ++qsa_index;
+                     } else {
+                         // ======================= the FFN half: router + shared expert now, the experts later =========
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 724bd2b..4241a0f 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1250,7 +1250,7 @@ struct Options {
+     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
+     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
+ #endif
+-    /// LoRA adapters on the mixers' output projections (strata/kernels/lora.hpp), llama.cpp's `--lora FILE` /
++    /// LoRA adapters on the mixers' projections (strata/kernels/lora.hpp), llama.cpp's `--lora FILE` /
+     /// `--lora-scaled FILE:SCALE` adapter GGUFs, summed.  None by default; --serve switches them per request.
+     std::vector<std::pair<std::string, float>> lora_files;
+ };
+@@ -1442,7 +1442,8 @@ void usage() {
+                  "  --loop-cd-think-ids START END  <think> and </think> token IDs (default 248068 248069; implies --loop-cd-thinking)\n"
+ #endif
+                  "  --lora FILE / --lora-scaled FILE:SCALE[,...]  a LoRA adapter GGUF (llama.cpp's format) on the\n"
+-                 "                       ssm_out / attn_output projections.  --serve: requests switch it (lora=0|1)\n"
++                 "                       ssm_out (GDN) / attn_output, attn_q, attn_k, attn_v (QSA) projections.  --serve:\n"
++                 "                       requests switch it (lora=0|1)\n"
+                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
+                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
+                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
+@@ -3003,13 +3004,14 @@ static bool pcie_auto_split_ok() {
+ }
+ 
+ // --lora / --lora-scaled: llama.cpp's `llama_adapter_lora_init` for the projections the engine adapts (every
+-// file's `blk.<l>.{ssm_out,attn_output}.weight.lora_{a,b}`, B times scale * alpha / rank, several files' ranks
+-// stacked), into the tables `lora_upload` takes.  A tensor the engine does not adapt is an error: running part of
+-// an adapter would give neither model.  `summary` is what INFO reports; `digest` identifies the uploaded tables.
++// file's `blk.<l>.{ssm_out,attn_q,attn_k,attn_v,attn_output}.weight.lora_{a,b}`, B times scale * alpha / rank,
++// several files' ranks stacked per layer AND per projection), into the tables `lora_upload` takes.  A tensor the
++// engine does not adapt is an error: running part of an adapter would give neither model.  `summary` is what INFO
++// reports; `digest` identifies the uploaded tables.
+ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g, std::string& summary, uint64_t& digest,
+                         std::string& err) {
+     const int64_t L = g.n_layers, N = g.n_embd;
+-    std::vector<strata::kernels::LoraLayerHost> layers((size_t) L);
++    std::vector<std::array<strata::kernels::LoraLayerHost, strata::kernels::kLoraProjs>> layers((size_t) L);
+     auto f32_of = [&](const strata::GgufFile& f, const strata::TensorInfo& t, std::vector<float>& out) -> bool {
+         const uint8_t* p = f.tensor_data(t);
+         out.resize((size_t) t.elements());
+@@ -3062,26 +3064,43 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g,
+                     return false;
+                 }
+                 const bool qsa = strata::core::is_qsa_layer(g, l);
+-                const std::string want = qsa ? "attn_output" : "ssm_out";
+-                if (want != which) {
+-                    err = path + ": " + base + ": the engine adapts only blk." + std::to_string(l) + "." + want + ".weight";
++                // which projections this layer's family has, with the geometry they are validated against (the
++                // same tables layout.cpp checks: attn_q holds q | gate per head, the packed llama.cpp tensor)
++                int slot = -1;
++                int64_t n_in = 0, n_out = N;
++                if (qsa) {
++                    if (which == std::string("attn_output")) { slot = (int) strata::kernels::LoraProj::out; n_in = g.n_head * g.head_dim; }
++                    else if (which == std::string("attn_q")) { slot = (int) strata::kernels::LoraProj::q; n_in = N; n_out = 2 * g.n_head * g.head_dim; }
++                    else if (which == std::string("attn_k") || which == std::string("attn_v")) {
++                        slot = which == std::string("attn_k") ? (int) strata::kernels::LoraProj::k
++                                                               : (int) strata::kernels::LoraProj::v;
++                        n_in = N;
++                        n_out = g.n_head_kv * g.head_dim;
++                    }
++                } else if (which == std::string("ssm_out")) {
++                    slot = (int) strata::kernels::LoraProj::out;
++                    n_in = g.ssm_value_dim;
++                }
++                if (slot < 0) {
++                    const std::string want = qsa ? "attn_q, attn_k, attn_v or attn_output" : "ssm_out";
++                    err = path + ": " + base + ": the engine adapts only " + want + ".weight on layer " +
++                          std::to_string(l) + " (a " + (qsa ? std::string("QSA") : std::string("GDN")) + " layer)";
+                     return false;
+                 }
+-                const int64_t n_in = qsa ? g.n_head * g.head_dim : g.ssm_value_dim;
+                 const strata::TensorInfo &ta = *pr.first, &tb = *pr.second;
+                 // llama.cpp's shapes: lora_a ne = [n_in, r], lora_b ne = [r, n_out]
+                 if (ta.shape.size() != 2 || tb.shape.size() != 2 || (int64_t) ta.shape[0] != n_in ||
+-                    (int64_t) tb.shape[1] != N || ta.shape[1] != tb.shape[0] || ta.shape[1] == 0) {
++                    (int64_t) tb.shape[1] != n_out || ta.shape[1] != tb.shape[0] || ta.shape[1] == 0) {
+                     err = path + ": " + base + ": lora_a must be [" + std::to_string((long long) n_in) + ", r] and lora_b [r, " +
+-                          std::to_string((long long) N) + "]";
++                          std::to_string((long long) n_out) + "]";
+                     return false;
+                 }
+                 const int64_t r = (int64_t) ta.shape[1];
+                 std::vector<float> a, b;
+                 if (!f32_of(f, ta, a) || !f32_of(f, tb, b)) { err = path + ": " + err; return false; }
+                 const float s = (float) (alpha != 0.0 ? scale * alpha / (double) r : scale);
+-                strata::kernels::LoraLayerHost& h = layers[(size_t) l];
+-                if (!h.stack(n_in, N, r, s, a, b)) {
++                strata::kernels::LoraLayerHost& h = layers[(size_t) l][(size_t) slot];
++                if (!h.stack(n_in, n_out, r, s, a, b)) {
+                     err = base + ": the summed rank is above " + std::to_string((long long) strata::kernels::kLoraMaxRank);
+                     return false;
+                 }
+@@ -3092,23 +3111,25 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g,
+         }
+     }
+     int covered = 0;
+-    for (const auto& h : layers) covered += h.rank > 0;
++    for (const auto& l : layers)
++        for (const auto& h : l) covered += h.rank > 0;
+     {
+         strata::core::SessionIdentityBuilder b(0x4c4f5241ull);   // "LORA"
+-        for (int64_t l = 0; l < L; ++l) {
+-            const auto& h = layers[(size_t) l];
+-            b.i64("rank", h.rank);
+-            if (h.rank == 0) continue;
+-            b.bytes("a", h.a.data(), h.a.size() * sizeof(float));
+-            b.bytes("b", h.b.data(), h.b.size() * sizeof(float));
+-        }
++        for (int64_t l = 0; l < L; ++l)
++            for (int p = 0; p < strata::kernels::kLoraProjs; ++p) {   // in slot order out, q, k, v
++                const auto& h = layers[(size_t) l][(size_t) p];
++                b.i64("rank", h.rank);
++                if (h.rank == 0) continue;
++                b.bytes("a", h.a.data(), h.a.size() * sizeof(float));
++                b.bytes("b", h.b.data(), h.b.size() * sizeof(float));
++            }
+         digest = b.digest();
+         if (digest == 0) digest = 1;   // 0 means "none loaded"
+     }
+     const uint64_t bytes = strata::kernels::lora_device_bytes(layers);
+     if (!strata::kernels::lora_upload(layers, err)) return false;
+     summary = std::to_string(covered);
+-    std::fprintf(stderr, "strata generate: LoRA: %zu file%s, %d layers adapted, %.1f MiB per device\n",
++    std::fprintf(stderr, "strata generate: LoRA: %zu file%s, %d projections adapted, %.1f MiB per device\n",
+                  o.lora_files.size(), o.lora_files.size() == 1 ? "" : "s", covered, (double) bytes / (1024.0 * 1024.0));
+     return true;
+ }
+-- 
+2.56.1
+

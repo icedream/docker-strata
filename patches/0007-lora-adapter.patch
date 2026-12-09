@@ -1,0 +1,2821 @@
+From db509eb50e223b430e9160c30c07e821738d4ca1 Mon Sep 17 00:00:00 2001
+From: moro-mugi <251389679+moro-mugi@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:55:18 +0100
+Subject: [PATCH] lora: load llama.cpp adapter GGUFs and switch them per
+ request
+
+Carried from pull/3267 with the three-way apply the tree needs. The adapter applies to the two
+projections whose input is the mixer output and whose output is the layer's residual write: ssm_out
+on GDN layers and attn_output on QSA layers. A loaded adapter is switched per request, and with the
+switch off the projection output is untouched.
+
+Upstream-PR: https://github.com/Niko1221/Strata/pull/3267
+---
+ engine/cmake/strata_gpu_engine.cmake          |  13 +
+ .../strata/core/conversation_cache.hpp        |  76 +--
+ .../include/strata/core/conversation_file.hpp |   2 +
+ .../strata/core/conversation_snapshot.hpp     |   1 +
+ .../strata/core/conversation_spill.hpp        |  42 +-
+ engine/include/strata/kernels/lora.hpp        |  96 +++
+ engine/src/core/conversation_file.cpp         |   8 +-
+ engine/src/core/conversation_state.cpp        |  13 +-
+ engine/src/core/layer.cpp                     |  12 +-
+ engine/src/core/verify.cpp                    |   5 +-
+ engine/src/kernels/cuda/lora.cu               | 420 +++++++++++++
+ engine/src/kernels/lora_parity.cpp            | 315 ++++++++++
+ engine/src/prefill/lora_lm_prefill_parity.cpp | 573 ++++++++++++++++++
+ engine/src/prefill/prefill.cpp                |   8 +
+ engine/src/program/generate.cpp               | 283 +++++++--
+ terminal/serve/server.py                      |   9 +-
+ terminal/serve/server_parts/http_api.py       |  11 +-
+ terminal/serve/test_server.py                 |   6 +
+ 18 files changed, 1770 insertions(+), 123 deletions(-)
+ create mode 100644 engine/include/strata/kernels/lora.hpp
+ create mode 100644 engine/src/kernels/cuda/lora.cu
+ create mode 100644 engine/src/kernels/lora_parity.cpp
+ create mode 100644 engine/src/prefill/lora_lm_prefill_parity.cpp
+
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index 1729c05..2f4db3b 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -89,6 +89,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+                           src/kernels/cuda/kv_q4.cu
+                           src/kernels/cuda/fused_gr.cu
+                           src/kernels/cuda/cvec.cu
++                          src/kernels/cuda/lora.cu
+                           src/kernels/cuda/qsa_decode_attn.cu
+                           src/kernels/cuda/qsa_prompt_attn.cu
+                           src/kernels/cuda/fused_gdn.cu
+@@ -529,6 +530,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     add_test(NAME kv_host_dma_parity COMMAND kv_host_dma_parity)
+     set_tests_properties(kv_host_dma_parity PROPERTIES SKIP_RETURN_CODE 77)
+   endif()
++  if(STRATA_BUILD_TESTS AND STRATA_NATIVE_EXPERTS)
++    add_executable(lora_lm_prefill_parity src/prefill/lora_lm_prefill_parity.cpp)
++    target_include_directories(lora_lm_prefill_parity PRIVATE ${_strata_gpu_include_directories})
++    target_link_libraries(lora_lm_prefill_parity PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
++    add_test(NAME lora_lm_prefill_parity COMMAND lora_lm_prefill_parity)
++    set_tests_properties(lora_lm_prefill_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
++  endif()
+ 
+   # DFlash2 drafter tools (not built by default: cmake --build <dir> --target dflash2_parity dflash2_gemm_bench dflash2_attn_bench): the drafter against
+   # the torch port on a synthetic case (needs the pack and a case file, tools/dflash2/mk_parity_case.py), and the timing of its Q8 GEMM and attention
+@@ -1319,6 +1327,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+   target_include_directories(cvec_parity PRIVATE ${_strata_gpu_include_directories})
+   target_link_libraries(cvec_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+   add_test(NAME cvec_parity COMMAND cvec_parity)
++  # LoRA kernels versus double precision and the request switch through a captured graph.
++  add_executable(lora_parity src/kernels/lora_parity.cpp)
++  target_include_directories(lora_parity PRIVATE ${_strata_gpu_include_directories})
++  target_link_libraries(lora_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
++  add_test(NAME lora_parity COMMAND lora_parity)
+ 
+   # The rewritten per-hit and grouped expert kernels vs the previous ones, bitwise (GPU, synthetic, no model).
+   # `--bench` adds previous/new timings on engine-like shapes.
+diff --git a/engine/include/strata/core/conversation_cache.hpp b/engine/include/strata/core/conversation_cache.hpp
+index f3fe653..82b19fd 100644
+--- a/engine/include/strata/core/conversation_cache.hpp
++++ b/engine/include/strata/core/conversation_cache.hpp
+@@ -110,6 +110,7 @@ struct ConversationKvReuse {
+     // Loop execution mode compatibility key (0 when --loop-adapter is off; prevents cross-mode K/V reuse).
+     uint64_t loop_key = 0;
+ #endif
++    bool lora = true;   // the LoRA adapter's setting the K/V was computed with
+     size_t bytes() const {
+         size_t n = kv.capacity() * sizeof(ConversationKv) + stages.capacity() * sizeof(ConversationKvReuse) +
+                    ids.capacity() * sizeof(int32_t);
+@@ -224,6 +225,7 @@ struct SavedConversation {
+ #ifdef STRATA_WITH_LOOP
+     uint64_t loop_key = 0; // looped adapter execution mode key (0 = stock, 1 = T=1 bypass, >=2 = looped config hash)
+ #endif
++    bool lora = true;   // the LoRA adapter's setting (--lora; true when none is loaded)
+     // with a layer split, the later stages' own images, one per stage, in stage order
+     std::vector<SavedConversation> stage_images;
+     // STRATA_PARK_ASYNC: set while a background copy fills this image's K/V; its deleter waits for that copy, and as
+@@ -343,17 +345,17 @@ public:
+     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
+ #ifdef STRATA_WITH_LOOP
+                 std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {},
+-                uint64_t loop_key = 0) {
++                uint64_t loop_key = 0, bool lora = true) {
+ #else
+-                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {}) {
++                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {}, bool lora = true) {
+ #endif
+         reuse_ = {};
+ #ifdef STRATA_WITH_LOOP
+-        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), loop_key};
+-        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, loop_key});
++        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), loop_key, lora};
++        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, loop_key, lora});
+ #else
+-        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids)};
+-        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}});
++        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), lora};
++        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, lora});
+ #endif
+         if (enabled() && candidate.bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
+     }
+@@ -368,14 +370,15 @@ public:
+     // main session wrote the RESTORED conversation's K/V into the new one's image (#1503, a cross-conversation leak).
+     template<class Token>
+ #ifdef STRATA_WITH_LOOP
+-    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0) {
++    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0, bool lora = true) {
+ #else
+-    ConversationKvReuse take_reuse_for(const std::vector<Token>& live) {
++    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, bool lora = true) {
+ #endif
+         ConversationKvReuse r = std::exchange(reuse_, {});
+ #ifdef STRATA_WITH_LOOP
+         if (r.loop_key != loop_key) return {};
+ #endif
++        if (r.lora != lora) return {};
+         const int64_t n = std::min<int64_t>((int64_t) r.ids.size(), (int64_t) live.size());
+         int64_t same = 0;
+         while (same < n && (int64_t) r.ids[(size_t) same] == (int64_t) live[(size_t) same]) ++same;
+@@ -389,11 +392,11 @@ public:
+     // take_reuse_for can use a positive prefix exactly when the first tokens match.
+     template<class Token>
+ #ifdef STRATA_WITH_LOOP
+-    bool has_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0) const {
+-        return retained_tokens() > 0 && reuse_.loop_key == loop_key && !reuse_.ids.empty() && !live.empty() &&
++    bool has_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0, bool lora = true) const {
++        return retained_tokens() > 0 && reuse_.loop_key == loop_key && reuse_.lora == lora && !reuse_.ids.empty() && !live.empty() &&
+ #else
+-    bool has_reuse_for(const std::vector<Token>& live) const {
+-        return retained_tokens() > 0 && !reuse_.ids.empty() && !live.empty() &&
++    bool has_reuse_for(const std::vector<Token>& live, bool lora = true) const {
++        return retained_tokens() > 0 && reuse_.lora == lora && !reuse_.ids.empty() && !live.empty() &&
+ #endif
+                (int64_t) reuse_.ids.front() == (int64_t) live.front();
+     }
+@@ -405,9 +408,10 @@ public:
+     template<class Token>
+ #ifdef STRATA_WITH_LOOP
+     Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
+-               uint64_t loop_key = 0) const {
++               uint64_t loop_key = 0, bool lora = true) const {
+ #else
+-    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
++    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
++               bool lora = true) const {
+ #endif
+         Match best;
+         // Ties prefer the most recently parked branch. The caller prefers its
+@@ -415,9 +419,9 @@ public:
+         for (size_t i = entries_.size(); i-- > 0;) {
+             const auto& e = entries_[i];
+ #ifdef STRATA_WITH_LOOP
+-            if (e.cvec != cvec || e.loop_key != loop_key) continue;
++            if (e.cvec != cvec || e.loop_key != loop_key || e.lora != lora) continue;
+ #else
+-            if (e.cvec != cvec) continue;
++            if (e.cvec != cvec || e.lora != lora) continue;
+ #endif
+             auto consider = [&](const ConversationCheckpoint& c, bool live) {
+                 const int64_t n = conversation_prefix(c, prompt, images);
+@@ -434,15 +438,15 @@ public:
+     template<class Token>
+ #ifdef STRATA_WITH_LOOP
+     bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec,
+-               uint64_t loop_key = 0) const {
++               uint64_t loop_key = 0, bool lora = true) const {
+ #else
+-    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const {
++    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec, bool lora = true) const {
+ #endif
+         for (const auto& e : entries_) {
+ #ifdef STRATA_WITH_LOOP
+-            if (e.cvec != cvec || e.loop_key != loop_key) continue;
++            if (e.cvec != cvec || e.loop_key != loop_key || e.lora != lora) continue;
+ #else
+-            if (e.cvec != cvec) continue;
++            if (e.cvec != cvec || e.lora != lora) continue;
+ #endif
+             if (conversation_covers(e.live, ids, images)) return true;
+             for (const auto& c : e.checkpoints)
+@@ -603,9 +607,9 @@ public:
+     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+ #ifdef STRATA_WITH_LOOP
+-                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0) {
++                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0, bool lora = true) {
+ #else
+-                           std::vector<size_t>* dropped_tokens = nullptr) {
++                           std::vector<size_t>* dropped_tokens = nullptr, bool lora = true) {
+ #endif
+         auto held = [&](const ConversationCheckpoint& c) {
+             if (c.ids == ids && c.imgs == images) return true;
+@@ -620,9 +624,9 @@ public:
+             for (const auto& c : e.checkpoints)
+                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+ #ifdef STRATA_WITH_LOOP
+-            if (e.cvec == cvec && e.loop_key == loop_key && !(guarded_ != 0 && serials_[i] == guarded_) &&
++            if (e.cvec == cvec && e.loop_key == loop_key && e.lora == lora && !(guarded_ != 0 && serials_[i] == guarded_) &&
+ #else
+-            if (e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
++            if (e.cvec == cvec && e.lora == lora && !(guarded_ != 0 && serials_[i] == guarded_) &&
+ #endif
+                 ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images))) {
+                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
+@@ -645,9 +649,9 @@ public:
+     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+ #ifdef STRATA_WITH_LOOP
+                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+-                           uint64_t loop_key = 0) const {
++                           uint64_t loop_key = 0, bool lora = true) const {
+ #else
+-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
++                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, bool lora = true) const {
+ #endif
+         auto held = [&](const ConversationCheckpoint& c) {
+             if (c.ids == ids && c.imgs == images) return true;
+@@ -661,9 +665,9 @@ public:
+             for (const auto& c : e.checkpoints)
+                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+ #ifdef STRATA_WITH_LOOP
+-            if (e.cvec != cvec || e.loop_key != loop_key || !deepest || deepest->ids.empty() || !held(*deepest) ||
++            if (e.cvec != cvec || e.loop_key != loop_key || e.lora != lora || !deepest || deepest->ids.empty() || !held(*deepest) ||
+ #else
+-            if (e.cvec != cvec || !deepest || deepest->ids.empty() || !held(*deepest) ||
++            if (e.cvec != cvec || e.lora != lora || !deepest || deepest->ids.empty() || !held(*deepest) ||
+ #endif
+                 (guarded_ != 0 && serials_[i] == guarded_))
+                 continue;
+@@ -680,16 +684,16 @@ public:
+     size_t parked_prefix_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+ #ifdef STRATA_WITH_LOOP
+                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+-                                uint64_t loop_key = 0) const {
++                                uint64_t loop_key = 0, bool lora = true) const {
+ #else
+-                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
++                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, bool lora = true) const {
+ #endif
+         size_t longest = 0;
+         for (const auto& e : entries_) {
+ #ifdef STRATA_WITH_LOOP
+-            if (e.cvec != cvec || e.loop_key != loop_key) continue;
++            if (e.cvec != cvec || e.loop_key != loop_key || e.lora != lora) continue;
+ #else
+-            if (e.cvec != cvec) continue;
++            if (e.cvec != cvec || e.lora != lora) continue;
+ #endif
+             const ConversationCheckpoint* deepest = nullptr;
+             for (const auto& c : e.checkpoints)
+@@ -707,9 +711,9 @@ public:
+         const size_t n = image.bytes();
+         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
+ #ifdef STRATA_WITH_LOOP
+-        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.loop_key);
++        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.loop_key, image.lora);
+ #else
+-        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
++        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.lora);
+ #endif
+         if (!make_room(n, held)) return false;
+         entries_.push_back(std::move(image));
+@@ -738,9 +742,9 @@ public:
+             throw;
+         }
+ #ifdef STRATA_WITH_LOOP
+-        drop_superseded(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec, nullptr, staged.loop_key);
++        drop_superseded(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec, nullptr, staged.loop_key, staged.lora);
+ #else
+-        drop_superseded(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec);
++        drop_superseded(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec, nullptr, staged.lora);
+ #endif
+         entries_.back() = std::move(staged);
+         ++next_serial_;
+diff --git a/engine/include/strata/core/conversation_file.hpp b/engine/include/strata/core/conversation_file.hpp
+index fd516fa..dac5afb 100644
+--- a/engine/include/strata/core/conversation_file.hpp
++++ b/engine/include/strata/core/conversation_file.hpp
+@@ -78,6 +78,8 @@ struct SessionConfig {
+     // the control vectors as loaded: a digest of the tables the engine uploaded (every file's content x its exact
+     // scale, summed), the mode, the layer range and the direction; 0 when none is loaded
+     uint64_t cvec = 0;
++    // the LoRA adapter as loaded (--lora): a digest of its tables and scales; 0 when none is loaded
++    uint64_t lora = 0;
+     // the arithmetic switches that change the computed state (name, value), in a fixed order
+     std::vector<std::pair<std::string, int64_t>> switches;
+ };
+diff --git a/engine/include/strata/core/conversation_snapshot.hpp b/engine/include/strata/core/conversation_snapshot.hpp
+index a95b6ac..cbafa9b 100644
+--- a/engine/include/strata/core/conversation_snapshot.hpp
++++ b/engine/include/strata/core/conversation_snapshot.hpp
+@@ -124,6 +124,7 @@ struct ConversationView {
+ #ifdef STRATA_WITH_LOOP
+     uint64_t loop_key = 0;
+ #endif
++    bool lora = true;
+ };
+ bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& session,
+                                  const ModelGeometry& g, const QsaState& draft, size_t& bytes, std::string& error);
+diff --git a/engine/include/strata/core/conversation_spill.hpp b/engine/include/strata/core/conversation_spill.hpp
+index db8cefd..14ebc22 100644
+--- a/engine/include/strata/core/conversation_spill.hpp
++++ b/engine/include/strata/core/conversation_spill.hpp
+@@ -279,6 +279,7 @@ public:
+ #ifdef STRATA_WITH_LOOP
+         uint64_t loop_key = 0;
+ #endif
++        bool lora = true;   // the LoRA adapter's setting the image was made under (kept here so best() skips other settings before any read)
+         uint64_t used = 0;                               // last use (written, matched-and-read): the least recently used goes first
+         ConversationCheckpoint live;                     // ids and images only
+         std::vector<ConversationCheckpoint> checkpoints;   // ids and images only
+@@ -347,9 +348,9 @@ public:
+         Entry e;
+         if (ok) {
+ #ifdef STRATA_WITH_LOOP
+-            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.loop_key = image.loop_key;
++            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.loop_key = image.loop_key; e.lora = image.lora;
+ #else
+-            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
++            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.lora = image.lora;
+ #endif
+             e.live = stub(image.live);
+             for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
+@@ -379,18 +380,19 @@ public:
+     template <class Token>
+ #ifdef STRATA_WITH_LOOP
+     ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
+-                                  bool cvec, uint64_t loop_key = 0) const {
++                                  bool cvec, uint64_t loop_key = 0, bool lora = true) const {
+ #else
+-    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
++    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
++                                bool lora = true) const {
+ #endif
+         std::lock_guard<std::mutex> lk(mu_);
+         ConversationCache::Match m;
+         for (size_t i = entries_.size(); i-- > 0;) {
+             const Entry& e = entries_[i];
+ #ifdef STRATA_WITH_LOOP
+-            if (e.cvec != cvec || e.loop_key != loop_key) continue;
++            if (e.cvec != cvec || e.loop_key != loop_key || e.lora != lora) continue;
+ #else
+-            if (e.cvec != cvec) continue;
++            if (e.cvec != cvec || e.lora != lora) continue;
+ #endif
+             auto consider = [&](const ConversationCheckpoint& c, bool live) {
+                 const int64_t n = conversation_prefix(c, prompt, images);
+@@ -458,9 +460,9 @@ public:
+     /// token counts of the deleted entries.
+ #ifdef STRATA_WITH_LOOP
+     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
+-                                        bool cvec, uint64_t loop_key = 0) {
++                                        bool cvec, uint64_t loop_key = 0, bool lora = true) {
+ #else
+-    std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec) {
++    std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec, bool lora = true) {
+ #endif
+         SavedConversation image_live;   // (tokens and pictures only)
+         image_live.live.ids = ids;
+@@ -469,6 +471,7 @@ public:
+ #ifdef STRATA_WITH_LOOP
+         image_live.loop_key = loop_key;
+ #endif
++        image_live.lora = lora;
+         std::lock_guard<std::mutex> lk(mu_);
+         std::vector<size_t> out;
+         for (size_t i = entries_.size(); i-- > 0;)
+@@ -508,9 +511,9 @@ private:
+     static bool superseded_by(const Entry& e, const SavedConversation& image) {
+         const size_t n = e.live.ids.size();
+ #ifdef STRATA_WITH_LOOP
+-        if (n == 0 || e.cvec != image.cvec || e.loop_key != image.loop_key || n > image.live.ids.size() ||
++        if (n == 0 || e.cvec != image.cvec || e.loop_key != image.loop_key || e.lora != image.lora || n > image.live.ids.size() ||
+ #else
+-        if (n == 0 || e.cvec != image.cvec || n > image.live.ids.size() ||
++        if (n == 0 || e.cvec != image.cvec || e.lora != image.lora || n > image.live.ids.size() ||
+ #endif
+             !std::equal(e.live.ids.begin(), e.live.ids.end(), image.live.ids.begin())) return false;
+         for (const auto& k : e.live.imgs) {   // its pictures are the first ones of the image's
+@@ -538,13 +541,11 @@ private:
+         std::string b = "SPM1";
+ #endif
+         put_pod(b, id.model); put_pod(b, id.config);
++        put_pod(b, (uint8_t) ((e.cvec ? 1 : 0) | (e.lora ? 0 : 2)));   // bit 1: LoRA off
+ #ifdef STRATA_WITH_LOOP
+-        put_pod(b, (uint8_t) e.cvec);
+         if (e.loop_key != 0) put_pod(b, e.loop_key);
+-        put_pod(b, e.bytes);
+-#else
+-        put_pod(b, (uint8_t) e.cvec); put_pod(b, e.bytes);
+ #endif
++        put_pod(b, e.bytes);
+         put_ckpt(b, e.live);
+         put_pod(b, (uint64_t) e.checkpoints.size());
+         for (const auto& c : e.checkpoints) put_ckpt(b, c);
+@@ -620,7 +621,9 @@ private:
+                 if (good) {
+                     r.at = 4;
+                     const uint64_t model = r.pod<uint64_t>(), config = r.pod<uint64_t>();
+-                    f.e.cvec = r.pod<uint8_t>() != 0;
++                    const uint8_t flags = r.pod<uint8_t>();
++                    f.e.cvec = (flags & 1) != 0;
++                    f.e.lora = (flags & 2) == 0;
+ #ifdef STRATA_WITH_LOOP
+                     f.e.loop_key = is_v2 ? r.pod<uint64_t>() : 0;
+ #endif
+@@ -679,15 +682,16 @@ template <class Token>
+ std::pair<int64_t, bool> conversation_image_prefix(const SavedConversation& s, const std::vector<Token>& prompt,
+ #ifdef STRATA_WITH_LOOP
+                                                    const std::vector<ConversationImageKey>& images, bool cvec,
+-                                                   uint64_t loop_key = 0) {
++                                                   uint64_t loop_key = 0, bool lora = true) {
+ #else
+-                                                   const std::vector<ConversationImageKey>& images, bool cvec) {
++                                                   const std::vector<ConversationImageKey>& images, bool cvec,
++                                                   bool lora = true) {
+ #endif
+     std::pair<int64_t, bool> m{0, false};
+ #ifdef STRATA_WITH_LOOP
+-    if (s.cvec != cvec || s.loop_key != loop_key) return m;
++    if (s.cvec != cvec || s.loop_key != loop_key || s.lora != lora) return m;
+ #else
+-    if (s.cvec != cvec) return m;
++    if (s.cvec != cvec || s.lora != lora) return m;
+ #endif
+     const int64_t l = conversation_prefix(s.live, prompt, images);
+     if (l > m.first) m = {l, true};
+diff --git a/engine/include/strata/kernels/lora.hpp b/engine/include/strata/kernels/lora.hpp
+new file mode 100644
+index 0000000..0091192
+--- /dev/null
++++ b/engine/include/strata/kernels/lora.hpp
+@@ -0,0 +1,96 @@
++// include/strata/kernels/lora.hpp - a LoRA adapter on the mixer's output projections: the engine's side of
++// llama.cpp's `llama_adapter_lora` (`--lora` / `--lora-scaled`), for the two projections whose input is the
++// mixer's output and whose output is the layer's residual write:
++//
++//   GDN layers:  ssm_out.weight       (ssm_value_dim -> n_embd)
++//   QSA layers:  attn_output.weight   (n_head * head_dim -> n_embd)
++//
++// For layer l with an adapter there, the projection's output y = W x becomes
++//
++//   y <- y + s B (A x)        A = lora_a (rank x n_in), B = lora_b (n_out x rank), s = scale * alpha / rank
++//
++// exactly llama.cpp's `llm_build_lora_mm` (alpha 0: s = scale).  Several files are summed: their ranks are stacked,
++// each B already multiplied by its own s.  A and B stay fp32 on every device that runs the layer (tens of MB), the
++// products are fp32.  Off unless an adapter is loaded; a loaded one is switched per request through a device flag,
++// so the captured graphs are the same either way.  With the flag off the projection's output is untouched: the
++// result is bit-identical to the engine without an adapter.  The MTP draft layer never has one (it drafts; the
++// verified tokens are the adapted model's).
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace strata::kernels {
++
++/// One layer's adapter as the loader builds it (host): `a` rank x n_in, `b` n_out x rank, B already scaled.
++struct LoraLayerHost {
++    int64_t rank = 0, n_in = 0, n_out = 0;
++    std::vector<float> a, b;
++    bool stack(int64_t in, int64_t out, int64_t r, float s, const std::vector<float>& add_a, const std::vector<float>& add_b);
++};
++
++/// Largest summed rank of one layer (a block holds a chunk of tokens' A x in shared memory).
++constexpr int64_t kLoraMaxRank = 512;
++/// Tokens a call may pass while its stream is being captured (the decode and verify windows); a longer call (the
++/// prompt path, eager) uses a scratch grown on demand.
++constexpr int64_t kLoraCaptureTokens = 64;
++
++inline bool LoraLayerHost::stack(int64_t in, int64_t out, int64_t r, float s,
++                                 const std::vector<float>& add_a, const std::vector<float>& add_b) {
++    const int64_t r0 = rank, rn = r0 + r;
++    if (rn > kLoraMaxRank) return false;
++    n_in = in;
++    n_out = out;
++    a.insert(a.end(), add_a.begin(), add_a.end());
++    std::vector<float> nb((size_t) (out * rn));
++    for (int64_t i = 0; i < out; ++i) {
++        for (int64_t k = 0; k < r0; ++k) nb[(size_t) (i * rn + k)] = b[(size_t) (i * r0 + k)];
++        for (int64_t k = 0; k < r; ++k) nb[(size_t) (i * rn + r0 + k)] = s * add_b[(size_t) (i * r + k)];
++    }
++    b = std::move(nb);
++    rank = rn;
++    return true;
++}
++
++struct Lora {
++    bool loaded = false;
++    int64_t rank_max = 0;          ///< the largest summed rank of any layer
++    std::vector<bool> adapted;     ///< per layer: an adapter on its output projection
++    /// Layer l's output projection is followed by the adapter.  Decided at load time, never per request: it adds
++    /// kernels to the graphs, so the graphs depend on it.
++    bool covers(int64_t l) const { return loaded && l >= 0 && l < (int64_t) adapted.size() && adapted[(size_t) l]; }
++};
++
++/// The loaded adapter (empty until `lora_upload`).
++const Lora& lora();
++
++/// Upload the adapter built by the loader (`layers` has n_layers entries; rank 0 = none there).  Starts ON.  Once,
++/// before any graph is captured (the graphs hold the tables' addresses).
++bool lora_upload(const std::vector<LoraLayerHost>& layers, std::string& err);
++
++/// A layer split: put the loaded adapter's tables on the CURRENT device too (lora_apply uses the tables of the
++/// device it runs on).  No-op without an adapter or when this device has them already.
++bool lora_replicate(std::string& err);
++
++/// The per-request switch, on every device that holds the adapter.  Synchronizes them when it changes, so call
++/// it between requests.
++void lora_set_enabled(bool on);
++bool lora_enabled();
++
++/// Device bytes of the tables on one device (the VRAM a layer split's stage pays for them).
++uint64_t lora_device_bytes();
++/// The same for tables the loader built, before anything is uploaded (a layer split's VRAM estimate).
++uint64_t lora_device_bytes(const std::vector<LoraLayerHost>& layers);
++
++/// y[t * ldy + o] += s B (A x[t * ldx + :]) for t < n, o < n_out, gated by the device flag (off: nothing written).
++/// No-op for a layer the adapter does not cover.  ldx / ldy 0 = dense rows.  Capturable for n <= kLoraCaptureTokens
++/// (two kernels per 8 tokens through the layer's own scratch, the second a programmatic dependent launch where
++/// the device has it; no host sync); a longer eager call runs two tiled
++/// products through a per-stream scratch grown on demand.
++void lora_apply(int64_t layer, const float* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream);
++/// The same with x as FP16 bits (the prompt path's gated attention, `attn_h`).
++void lora_apply_f16(int64_t layer, const uint16_t* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream);
++
++}  // namespace strata::kernels
+diff --git a/engine/src/core/conversation_file.cpp b/engine/src/core/conversation_file.cpp
+index d04154c..8e12ee2 100644
+--- a/engine/src/core/conversation_file.cpp
++++ b/engine/src/core/conversation_file.cpp
+@@ -688,7 +688,7 @@ void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
+ 
+ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr) {
+     for (int64_t g : s.geometry) o.i64(g);
+-    o.i64(s.layer_lo); o.i64(s.layer_hi); o.u64(s.cvec ? 1 : 0);
++    o.i64(s.layer_lo); o.i64(s.layer_hi); o.u64((s.cvec ? 1 : 0) | (s.lora ? 0 : 2));   // bit 1: the LoRA adapter off (0 in older files)
+     put_checkpoint(o, s.live);
+     o.u64(s.checkpoints.size());
+     for (const auto& c : s.checkpoints) put_checkpoint(o, c);
+@@ -781,8 +781,9 @@ bool get_payload(In& in, SavedConversation& s) {
+     if (in.limits.layer_range &&
+         (in.limits.layer_range->first != s.layer_lo || in.limits.layer_range->second != s.layer_hi))
+         return in.fail("saved with another layer range than this runtime's");
+-    if (cvec > 1) return in.fail("invalid cvec flag");
+-    s.cvec = cvec == 1;
++    if (cvec > 3) return in.fail("invalid cvec flag");
++    s.cvec = (cvec & 1) != 0;
++    s.lora = (cvec & 2) == 0;
+     if (!get_checkpoint(in, s.live)) return false;
+     uint64_t n = 0;
+     // a checkpoint is at least 8 counts + used = 72 bytes; a K/V layer at least 7 + 5 = 96
+@@ -912,6 +913,7 @@ uint64_t session_config_fingerprint(const SessionConfig& c) {
+     b.f64("rope.beta_fast", c.rope.beta_fast);
+     b.f64("rope.beta_slow", c.rope.beta_slow);
+     b.u64("cvec", c.cvec);
++    if (c.lora != 0) b.u64("lora", c.lora);   // absent without an adapter: older files keep their fingerprint
+     b.u64("switches", c.switches.size());
+     for (const auto& [name, value] : c.switches) b.i64("switch." + name, value);
+     return b.digest();
+diff --git a/engine/src/core/conversation_state.cpp b/engine/src/core/conversation_state.cpp
+index 394d2c3..a544f4a 100644
+--- a/engine/src/core/conversation_state.cpp
++++ b/engine/src/core/conversation_state.cpp
+@@ -613,10 +613,10 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
+     const auto p1 = now();
+     const long cf0 = ptr ? conversation_trace::thread_minflt() : 0;
+ #ifdef STRATA_WITH_LOOP
+-    captured.cvec = view.cvec; captured.loop_key = view.loop_key;
++    captured.cvec = view.cvec; captured.loop_key = view.loop_key; captured.lora = view.lora;
+     captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints, storage);
+ #else
+-    captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints, storage);
++    captured.cvec = view.cvec; captured.lora = view.lora; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints, storage);
+ #endif
+     const long ck_faults = ptr ? conversation_trace::thread_minflt() - cf0 : 0;
+     if (ptr)   // (E1: where each copied checkpoint's running state went: faults of the whole copy, address, heap or mapping)
+@@ -738,10 +738,10 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
+     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
+     captured.live.ids = view.ids; captured.live.imgs = view.images;
+ #ifdef STRATA_WITH_LOOP
+-    captured.cvec = view.cvec; captured.loop_key = view.loop_key;
++    captured.cvec = view.cvec; captured.loop_key = view.loop_key; captured.lora = view.lora;
+     captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
+ #else
+-    captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
++    captured.cvec = view.cvec; captured.lora = view.lora; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
+ #endif
+     if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
+     // STRATA_CKPT_ASYNC: the caller writes `meta` to the session file at once, so the running state's copy lands first
+@@ -799,9 +799,9 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
+     if (image.layer_lo != ss.layer_lo || image.layer_hi != ss.layer_hi)
+         return fail(error, "snapshot from another session layer range");
+ #ifdef STRATA_WITH_LOOP
+-    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec, image.loop_key};
++    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec, image.loop_key, image.lora};
+ #else
+-    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
++    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec, image.lora};
+ #endif
+     if (!view_validate(view, ss, g, error) || !conversation_checkpoint_validate(image.live, ss, g, error)) return false;
+     const size_t layers = owned_qsa(ss);
+@@ -880,6 +880,7 @@ ConversationSwap conversation_snapshot_swap(ConversationSwapPlan& plan, SavedCon
+ #ifdef STRATA_WITH_LOOP
+         captured.loop_key = active.loop_key;
+ #endif
++        captured.lora = active.lora;
+         captured.live.ids = conversation_detail::copy_beating(active.ids);
+         captured.live.imgs = conversation_detail::copy_beating(active.images);
+         captured.checkpoints = conversation_detail::copy_checkpoints_beating(active.checkpoints);
+diff --git a/engine/src/core/layer.cpp b/engine/src/core/layer.cpp
+index 933b560..1a3e533 100644
+--- a/engine/src/core/layer.cpp
++++ b/engine/src/core/layer.cpp
+@@ -31,6 +31,7 @@
+ #include "strata/kernels/native_flash_attn.hpp"
+ #include "strata/kernels/fused_gr.hpp"
+ #include "strata/kernels/cvec.hpp"
++#include "strata/kernels/lora.hpp"
+ #include "strata/kernels/qsa_decode_attn.hpp"
+ #include "strata/kernels/fused_gdn.hpp"
+ #include "strata/kernels/qsa_select.hpp"
+@@ -381,7 +382,11 @@ st_begin(layer, 15, stream);
+         quantize_q8_K(b.y, b.y_q8k, g.ssm_value_dim, stream);
+         quantize_q8_0(b.y, b.y_q8_0, g.ssm_value_dim, stream);
+     }
+-    }    if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,                        v.name("ssm_out.weight"), stream, err, b.y)) return false;    st_end(layer, 15, stream);    return true;}
++    }    if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,                        v.name("ssm_out.weight"), stream, err, b.y)) return false;
++    // --lora: out += s B (A y), the adapter on this projection
++    try { strata::kernels::lora_apply(layer, b.y, 0, 1, out, 0, stream); }
++    catch (const std::exception& error) { err = v.name("lora") + ": " + error.what(); return false; }
++       st_end(layer, 15, stream);    return true;}
+ // ================================ the MoE block ================================
+ uint64_t moe_buffers_bytes(const ModelGeometry& g, int64_t k) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2,
+ // x_bf16
+@@ -1339,7 +1344,10 @@ try {
+ } else {
+     s_gemv_q8k_split(b.attn_q8k, p_o.codes, p_o.scales, p_o.offset, out,
+                     g.n_head * g.head_dim, g.n_embd, f_o, stream);
+-}    return true;}
++}
++// --lora: out += s B (A attn32)
++try { strata::kernels::lora_apply(layer, b.attn32, 0, 1, out, 0, stream); }
++catch (const std::exception& error) { err = v.name("lora") + ": " + error.what(); return false; }    return true;}
+ // ================================ THE DOORBELL ================================
+ namespace {}
+ // namespace
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 7196501..e063452 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -77,6 +77,7 @@ bool nv8211_batch_wide() {
+ #ifdef STRATA_WITH_LOOP
+ #include "strata/kernels/loop_adapter.hpp"
+ #endif
++#include "strata/kernels/lora.hpp"
+ #include "strata/kernels/gr.hpp"
+ #include "strata/kernels/kv_q4.hpp"
+ #include "strata/kernels/kv_q8.hpp"
+@@ -2270,7 +2271,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                                     next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !self_commit &&
+ #endif
+                                     tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
+-                                    wout->native_type == 8;
++                                    wout->native_type == 8 && !strata::kernels::lora().loaded;   // the fused kernel has no LoRA add
+                 if (use_mk) {
+                     mk_in_graph_ = true;
+                     strata::kernels::MkGdnArgs mka;
+@@ -2544,6 +2545,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #ifdef STRATA_WITH_LOOP
+                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
+ #endif
++                strata::kernels::lora_apply(l, y_ + (size_t) tb * ZV, ZV, n, bo_ + tb * N, N, cs);   // --lora
+                 }
+             } else {
+                 // ======================= QSA =======================
+@@ -3266,6 +3268,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
+                                   pass, l, LoopTarget::kQsaO, n, cs);
+ #endif
++                strata::kernels::lora_apply(l, attn32_ + tb * NH * HD, NH * HD, n, bo_ + tb * N, N, cs);   // --lora
+             }
+         } catch (const std::exception& e) {
+             err = "verify layer " + std::to_string(l) + ": " + e.what();
+diff --git a/engine/src/kernels/cuda/lora.cu b/engine/src/kernels/cuda/lora.cu
+new file mode 100644
+index 0000000..a41bd6b
+--- /dev/null
++++ b/engine/src/kernels/cuda/lora.cu
+@@ -0,0 +1,420 @@
++// src/kernels/cuda/lora.cu - see include/strata/kernels/lora.hpp.
++//
++// Two paths for y += B (A x), both reading the request flag on the device:
++//   * small (n <= SMALL_N tokens per launch, the decode and verify windows): h = A x, then y += B h, two kernels
++//     through the layer's own h.  The second is a programmatic dependent launch: it starts while the first runs and
++//     loads its column of B before it waits for h.
++//   * tiled (the prompt path, eager): h = X A^T and y += h B^T as two tiled fp32 GEMMs through a per-device scratch.
++#include "strata/kernels/lora.hpp"
++
++#include "strata/kernels/f16_bits.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <map>
++#include <mutex>
++#include <stdexcept>
++
++namespace strata::kernels {
++namespace {
++
++constexpr int SMALL_N = 8;          // tokens per launch pair of the small path
++constexpr int DOWN_THREADS = 256;   // A x: one block per row of A
++constexpr int DOWN_WARPS = DOWN_THREADS / 32;
++constexpr int UP_THREADS = 128;     // B h: one output per thread
++constexpr int TILE = 64, TK = 16, TILE_THREADS = 256;
++constexpr int kMaxSplits = 32, kSplitBlocks = 512;   // the tiled A x: K split until about this many blocks
++
++Lora g_lora;
++bool g_on_host = false;
++constexpr int kDevices = 64;
++// a: rank x n_in, bt: rank x n_out (B transposed), h: the small path's A x (SMALL_N x rank).  h is per layer: two
++// streams of one device never run the same layer at once, but a layer split with both stages on one card reads a
++// prompt on two streams at once, on different layers.
++struct LayerDev { float* a = nullptr; float* bt = nullptr; float* h = nullptr; };
++struct Scratch { float* h = nullptr; int64_t tokens = 0; };   // the tiled path's A x, T x rank_max
++struct DevTables {
++    std::vector<LayerDev> layers;
++    int* on = nullptr;
++    std::map<cudaStream_t, Scratch> scratch;   // per stream (see LayerDev); g_scratch_mu
++    bool ready() const { return on != nullptr; }
++};
++DevTables g_dev[kDevices];
++struct LayerHost { int64_t rank = 0, n_in = 0, n_out = 0; std::vector<float> a, bt; };
++std::vector<LayerHost> g_host;
++std::mutex g_scratch_mu;
++
++int cur_device() {
++    int d = 0;
++    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= kDevices) d = 0;
++    return d;
++}
++void free_tables(DevTables& t) {
++    for (LayerDev& l : t.layers) { cudaFree(l.a); cudaFree(l.bt); cudaFree(l.h); }
++    cudaFree(t.on);
++    for (auto& [stream, sc] : t.scratch) cudaFree(sc.h);
++    t = DevTables{};
++}
++bool upload_here(std::string& err) {
++    DevTables& t = g_dev[cur_device()];
++    if (t.ready()) return true;
++    const int flag = g_on_host ? 1 : 0;
++    t.layers.assign(g_host.size(), LayerDev{});
++    bool ok = cudaMalloc(&t.on, sizeof(int)) == cudaSuccess &&
++              cudaMemcpy(t.on, &flag, sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess;
++    for (size_t l = 0; ok && l < g_host.size(); ++l) {
++        const LayerHost& h = g_host[l];
++        if (h.rank == 0) continue;
++        LayerDev& d = t.layers[l];
++        ok = cudaMalloc(&d.a, h.a.size() * sizeof(float)) == cudaSuccess &&
++             cudaMalloc(&d.bt, h.bt.size() * sizeof(float)) == cudaSuccess &&
++             cudaMalloc(&d.h, (size_t) SMALL_N * h.rank * sizeof(float)) == cudaSuccess &&
++             cudaMemcpy(d.a, h.a.data(), h.a.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
++             cudaMemcpy(d.bt, h.bt.data(), h.bt.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
++    }
++    if (!ok) {
++        err = "lora: device allocation failed";
++        free_tables(t);
++        return false;
++    }
++    return true;
++}
++
++__device__ __forceinline__ float load_x(const float* x, int64_t i) { return __ldg(x + i); }
++__device__ __forceinline__ float load_x(const uint16_t* x, int64_t i) { return f32_from_f16(__ldg(x + i)); }
++
++// The small path (decode, verify, short eager calls), two kernels per SMALL_N tokens, deterministic (fixed
++// summation order, no atomics) and capturable (no host sync, the per-layer h allocated at upload):
++//   down: h[t, r] = sum_k a[r, k] x[t, k]    one block per row r of A (A read once, x from L2)
++//   up:   y[t, o] += sum_r bt[r, o] h[t, r]  one thread per output o (bt coalesced across the warp)
++template <typename XT, int NT>
++__global__ void __launch_bounds__(DOWN_THREADS) lora_down_kernel(const float* __restrict__ a, const XT* __restrict__ x,
++                                                                 int64_t ldx, float* __restrict__ h, int rank, int n_in,
++                                                                 const int* __restrict__ on) {
++    if (*on == 0) return;
++    __shared__ float red[NT][DOWN_WARPS];
++    const int r = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    const float* ar = a + (int64_t) r * n_in;
++    float p[NT];
++#pragma unroll
++    for (int t = 0; t < NT; ++t) p[t] = 0.0f;
++#pragma unroll 4
++    for (int k = threadIdx.x; k < n_in; k += DOWN_THREADS) {
++        const float av = __ldg(ar + k);
++#pragma unroll
++        for (int t = 0; t < NT; ++t) p[t] = fmaf(av, load_x(x, (int64_t) t * ldx + k), p[t]);
++    }
++#pragma unroll
++    for (int t = 0; t < NT; ++t) {
++        float v = p[t];
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++        if (lane == 0) red[t][warp] = v;
++    }
++    __syncthreads();
++    if (threadIdx.x < NT) {
++        float v = 0.0f;
++#pragma unroll
++        for (int w = 0; w < DOWN_WARPS; ++w) v += red[threadIdx.x][w];
++        h[threadIdx.x * rank + r] = v;
++    }
++}
++
++template <int NT>
++__global__ void __launch_bounds__(UP_THREADS) lora_up_kernel(const float* __restrict__ bt, const float* __restrict__ h,
++                                                             float* __restrict__ y, int64_t ldy, int rank, int n_out,
++                                                             const int* __restrict__ on) {
++    if (*on == 0) return;
++    extern __shared__ float hs[];   // NT x rank
++    for (int i = threadIdx.x; i < NT * rank; i += UP_THREADS) hs[i] = h[i];
++    __syncthreads();
++    const int o = blockIdx.x * UP_THREADS + threadIdx.x;
++    if (o >= n_out) return;
++    float acc[NT];
++#pragma unroll
++    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
++#pragma unroll 8
++    for (int r = 0; r < rank; ++r) {
++        const float bv = __ldg(bt + (int64_t) r * n_out + o);
++#pragma unroll
++        for (int t = 0; t < NT; ++t) acc[t] = fmaf(bv, hs[t * rank + r], acc[t]);
++    }
++#pragma unroll
++    for (int t = 0; t < NT; ++t) y[(int64_t) t * ldy + o] += acc[t];
++}
++
++// The up kernel when B fits in registers (rank <= PDL_RANK) and the device has programmatic dependent launch: the
++// same sums as lora_up_kernel, but the B column is loaded before cudaGridDependencySynchronize, while the down kernel
++// still runs.  The flag is read first, so an off request loads nothing (the host only writes it between syncs).
++// CUDA only: HIP has no PDL, and its compiler has no __ldcg.
++#if !defined(__HIPCC__)
++constexpr bool kPdl = true;
++constexpr int PDL_RANK = 64;
++template <int NT>
++__global__ void __launch_bounds__(UP_THREADS) lora_up_pdl_kernel(const float* __restrict__ bt, const float* h,
++                                                                 float* __restrict__ y, int64_t ldy, int rank, int n_out,
++                                                                 const int* __restrict__ on) {
++    if (*on == 0) return;
++    extern __shared__ float hs[];   // NT x rank
++    const int o = blockIdx.x * UP_THREADS + threadIdx.x;
++    float bv[PDL_RANK];
++#pragma unroll
++    for (int r = 0; r < PDL_RANK; ++r) bv[r] = (r < rank && o < n_out) ? __ldg(bt + (int64_t) r * n_out + o) : 0.0f;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    cudaGridDependencySynchronize();   // h written and visible; before sm_90 the launch is an ordinary one
++#endif
++    for (int i = threadIdx.x; i < NT * rank; i += UP_THREADS) hs[i] = __ldcg(h + i);
++    __syncthreads();
++    if (o >= n_out) return;
++    float acc[NT];
++#pragma unroll
++    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
++#pragma unroll
++    for (int r = 0; r < PDL_RANK; ++r) {
++        if (r < rank) {
++#pragma unroll
++            for (int t = 0; t < NT; ++t) acc[t] = fmaf(bv[r], hs[t * rank + r], acc[t]);
++        }
++    }
++#pragma unroll
++    for (int t = 0; t < NT; ++t) y[(int64_t) t * ldy + o] += acc[t];
++}
++#endif   // !__HIPCC__
++
++template <typename XT, int NT>
++void launch_small(const float* a, const float* bt, float* h, const XT* x, int64_t ldx, float* y, int64_t ldy, int rank,
++                  int n_in, int n_out, const int* on, cudaStream_t s) {
++    lora_down_kernel<XT, NT><<<(unsigned) rank, DOWN_THREADS, 0, s>>>(a, x, ldx, h, rank, n_in, on);
++    const unsigned up_blocks = (unsigned) ((n_out + UP_THREADS - 1) / UP_THREADS);
++    const size_t up_smem = (size_t) NT * rank * sizeof(float);
++#if !defined(__HIPCC__)
++    if (kPdl && rank <= PDL_RANK) {
++        cudaLaunchAttribute attr[1] = {};
++        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
++        attr[0].val.programmaticStreamSerializationAllowed = 1;
++        cudaLaunchConfig_t cfg = {};
++        cfg.gridDim = dim3(up_blocks);
++        cfg.blockDim = dim3(UP_THREADS);
++        cfg.dynamicSmemBytes = up_smem;
++        cfg.stream = s;
++        cfg.attrs = attr;
++        cfg.numAttrs = 1;
++        cudaLaunchKernelEx(&cfg, lora_up_pdl_kernel<NT>, bt, (const float*) h, y, ldy, rank, n_out, on);
++        return;
++    }
++#endif
++    lora_up_kernel<NT><<<up_blocks, UP_THREADS, up_smem, s>>>(bt, h, y, ldy, rank, n_out, on);
++}
++
++// C[T, N] (=, or += with `add`) X[T, K] . W, W given as [N, K] (w_nk) or [K, N] row-major, all fp32 but X.
++// 64 x 64 output tile per block, 4 x 4 per thread, K in slabs of 16.  Split K: block z sums k in [z kc, (z+1) kc)
++// into C + z * split_stride (the partial sums, added up by lora_sum_kernel in a fixed order).
++template <typename XT, bool W_NK>
++__global__ void __launch_bounds__(TILE_THREADS) lora_tiled_kernel(const XT* __restrict__ X, int64_t ldx,
++                                                                  const float* __restrict__ W, int64_t ldw,
++                                                                  float* __restrict__ C, int64_t ldc, int T, int N, int K,
++                                                                  int kc, int64_t split_stride, int add,
++                                                                  const int* __restrict__ on) {
++    if (*on == 0) return;
++    const int kb = blockIdx.z * kc, ke = min(K, kb + kc);
++    C += blockIdx.z * split_stride;
++    __shared__ float xs[TK][TILE + 1];
++    __shared__ float ws[TK][TILE + 1];
++    const int t0 = blockIdx.y * TILE, n0 = blockIdx.x * TILE;
++    const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;   // outputs (t0 + ty + 16 i, n0 + tx + 16 j)
++    float acc[4][4] = {};
++    for (int k0 = kb; k0 < ke; k0 += TK) {
++        for (int i = threadIdx.x; i < TILE * TK; i += TILE_THREADS) {
++            const int row = i / TK, kk = i % TK, k = k0 + kk;   // row-fastest over k: coalesced X and [N, K] W
++            const int t = t0 + row, nn = n0 + row;
++            xs[kk][row] = t < T && k < ke ? load_x(X, (int64_t) t * ldx + k) : 0.0f;
++            if (W_NK) ws[kk][row] = nn < N && k < ke ? __ldg(W + (int64_t) nn * ldw + k) : 0.0f;
++        }
++        if (!W_NK)
++            for (int i = threadIdx.x; i < TILE * TK; i += TILE_THREADS) {
++                const int kk = i / TILE, col = i % TILE, k = k0 + kk, nn = n0 + col;   // coalesced [K, N] W
++                ws[kk][col] = nn < N && k < ke ? __ldg(W + (int64_t) k * ldw + nn) : 0.0f;
++            }
++        __syncthreads();
++#pragma unroll
++        for (int kk = 0; kk < TK; ++kk) {
++            float xv[4], wv[4];
++#pragma unroll
++            for (int i = 0; i < 4; ++i) { xv[i] = xs[kk][ty + 16 * i]; wv[i] = ws[kk][tx + 16 * i]; }
++#pragma unroll
++            for (int i = 0; i < 4; ++i)
++#pragma unroll
++                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(xv[i], wv[j], acc[i][j]);
++        }
++        __syncthreads();
++    }
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const int t = t0 + ty + 16 * i;
++        if (t >= T) continue;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const int nn = n0 + tx + 16 * j;
++            if (nn >= N) continue;
++            float* c = C + (int64_t) t * ldc + nn;
++            *c = add ? *c + acc[i][j] : acc[i][j];
++        }
++    }
++}
++
++// out[i] = sum_z part[z * count + i], z in order
++__global__ void lora_sum_kernel(const float* __restrict__ part, int splits, int64_t count, float* __restrict__ out,
++                                const int* __restrict__ on) {
++    if (*on == 0) return;
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= count) return;
++    float v = 0.0f;
++    for (int z = 0; z < splits; ++z) v += part[z * count + i];
++    out[i] = v;
++}
++
++bool capturing(cudaStream_t s) {
++    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
++    return cudaStreamIsCapturing(s, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
++}
++
++template <typename XT>
++void apply(int64_t layer, const XT* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream) {
++    if (!g_lora.covers(layer) || n < 1) return;
++    DevTables& t = g_dev[cur_device()];
++    if (!t.ready()) throw std::runtime_error("lora_apply: the adapter is not on this device (lora_replicate)");
++    const LayerHost& h = g_host[(size_t) layer];
++    const LayerDev& d = t.layers[(size_t) layer];
++    const cudaStream_t s = (cudaStream_t) stream;
++    if (ldx == 0) ldx = h.n_in;
++    if (ldy == 0) ldy = h.n_out;
++    const bool cap = capturing(s);
++    if (cap && n > kLoraCaptureTokens) throw std::runtime_error("lora_apply: too many tokens for a captured call");
++    if (cap || n <= 4 * SMALL_N) {
++        for (int64_t t0 = 0; t0 < n; t0 += SMALL_N) {
++            const int nb = (int) std::min<int64_t>(SMALL_N, n - t0);
++            const XT* xt = x + t0 * ldx;
++            float* yt = y + t0 * ldy;
++            const int R = (int) h.rank, I = (int) h.n_in, O = (int) h.n_out;
++            switch (nb) {
++            case 1: launch_small<XT, 1>(d.a, d.bt, d.h, xt, ldx, yt, ldy, R, I, O, t.on, s); break;
++            case 2: launch_small<XT, 2>(d.a, d.bt, d.h, xt, ldx, yt, ldy, R, I, O, t.on, s); break;
++            case 3: launch_small<XT, 3>(d.a, d.bt, d.h, xt, ldx, yt, ldy, R, I, O, t.on, s); break;
++            case 4: launch_small<XT, 4>(d.a, d.bt, d.h, xt, ldx, yt, ldy, R, I, O, t.on, s); break;
++            case 5: launch_small<XT, 5>(d.a, d.bt, d.h, xt, ldx, yt, ldy, R, I, O, t.on, s); break;
++            case 6: launch_small<XT, 6>(d.a, d.bt, d.h, xt, ldx, yt, ldy, R, I, O, t.on, s); break;
++            case 7: launch_small<XT, 7>(d.a, d.bt, d.h, xt, ldx, yt, ldy, R, I, O, t.on, s); break;
++            default: launch_small<XT, 8>(d.a, d.bt, d.h, xt, ldx, yt, ldy, R, I, O, t.on, s); break;
++            }
++        }
++    } else {
++        if (!g_on_host) return;   // eager: the host flag is the device flag
++        float* hs = nullptr;
++        {
++            std::lock_guard<std::mutex> lock(g_scratch_mu);
++            Scratch& sc = t.scratch[s];
++            if (sc.tokens < n) {   // only this stream uses it: what it queued must finish first
++                cudaStreamSynchronize(s);
++                cudaFree(sc.h);
++                sc = Scratch{};
++                if (cudaMalloc(&sc.h, (size_t) (kMaxSplits + 1) * n * g_lora.rank_max * sizeof(float)) != cudaSuccess)
++                    throw std::runtime_error("lora_apply: scratch allocation failed");
++                sc.tokens = n;
++            }
++            hs = sc.h;
++        }
++        // A x: rank fits one or two tiles across, so K is split until the GPU has blocks enough
++        const int64_t tiles = ((h.rank + TILE - 1) / TILE) * ((n + TILE - 1) / TILE);
++        const int64_t slabs = (h.n_in + TK - 1) / TK;
++        const int splits = (int) std::max<int64_t>(1, std::min<int64_t>({(int64_t) kMaxSplits, (kSplitBlocks + tiles - 1) / tiles,
++                                                                         slabs / 8}));
++        const int kc = (int) (((slabs + splits - 1) / splits) * TK);
++        const int64_t count = n * h.rank;
++        float* hsum = hs + (int64_t) splits * count;
++        const dim3 g1((unsigned) ((h.rank + TILE - 1) / TILE), (unsigned) ((n + TILE - 1) / TILE), (unsigned) splits);
++        lora_tiled_kernel<XT, true><<<g1, TILE_THREADS, 0, s>>>(x, ldx, d.a, h.n_in, hs, h.rank, (int) n, (int) h.rank,
++                                                               (int) h.n_in, kc, count, 0, t.on);
++        lora_sum_kernel<<<(unsigned) ((count + 255) / 256), 256, 0, s>>>(hs, splits, count, hsum, t.on);
++        const dim3 g2((unsigned) ((h.n_out + TILE - 1) / TILE), (unsigned) ((n + TILE - 1) / TILE));
++        lora_tiled_kernel<float, false><<<g2, TILE_THREADS, 0, s>>>(hsum, h.rank, d.bt, h.n_out, y, ldy, (int) n,
++                                                                    (int) h.n_out, (int) h.rank, (int) h.rank, 0, 1, t.on);
++    }
++    if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("lora_apply: launch failed");
++}
++
++}  // namespace
++
++const Lora& lora() { return g_lora; }
++
++bool lora_upload(const std::vector<LoraLayerHost>& layers, std::string& err) {
++    if (g_lora.loaded) { err = "lora: an adapter is already loaded"; return false; }
++    g_host.assign(layers.size(), LayerHost{});
++    Lora l;
++    l.adapted.assign(layers.size(), false);
++    for (size_t i = 0; i < layers.size(); ++i) {
++        const LoraLayerHost& src = layers[i];
++        if (src.rank == 0) continue;
++        if (src.rank < 0 || src.rank > kLoraMaxRank || src.n_in < 1 || src.n_out < 1 ||
++            src.a.size() != (size_t) (src.rank * src.n_in) || src.b.size() != (size_t) (src.n_out * src.rank)) {
++            err = "lora: bad tables for layer " + std::to_string(i);
++            g_host.clear();
++            return false;
++        }
++        LayerHost& h = g_host[i];
++        h.rank = src.rank; h.n_in = src.n_in; h.n_out = src.n_out;
++        h.a = src.a;
++        h.bt.resize(src.b.size());
++        for (int64_t o = 0; o < src.n_out; ++o)
++            for (int64_t r = 0; r < src.rank; ++r) h.bt[(size_t) (r * src.n_out + o)] = src.b[(size_t) (o * src.rank + r)];
++        l.adapted[i] = true;
++        l.rank_max = std::max(l.rank_max, src.rank);
++    }
++    if (l.rank_max == 0) { err = "lora: the adapter covers no layer"; g_host.clear(); return false; }
++    g_on_host = true;
++    if (!upload_here(err)) { g_host.clear(); return false; }
++    l.loaded = true;
++    g_lora = l;
++    return true;
++}
++
++bool lora_replicate(std::string& err) { return !g_lora.loaded || upload_here(err); }
++
++void lora_set_enabled(bool on) {
++    if (!g_lora.loaded || on == g_on_host) return;
++    int prev = 0;
++    cudaGetDevice(&prev);
++    const int v = on ? 1 : 0;
++    for (int d = 0; d < kDevices; ++d) {
++        if (!g_dev[d].ready()) continue;
++        cudaSetDevice(d);
++        cudaDeviceSynchronize();   // nothing in flight may still read the flag
++        cudaMemcpy(g_dev[d].on, &v, sizeof(int), cudaMemcpyHostToDevice);
++    }
++    cudaSetDevice(prev);
++    g_on_host = on;
++}
++
++bool lora_enabled() { return g_lora.loaded && g_on_host; }
++
++uint64_t lora_device_bytes(const std::vector<LoraLayerHost>& layers) {
++    uint64_t b = sizeof(int);
++    for (const LoraLayerHost& l : layers) b += (uint64_t) (l.a.size() + l.b.size() + SMALL_N * l.rank) * sizeof(float);
++    return b;
++}
++
++uint64_t lora_device_bytes() {
++    uint64_t b = sizeof(int);
++    for (const LayerHost& l : g_host) b += (uint64_t) (l.a.size() + l.bt.size() + SMALL_N * l.rank) * sizeof(float);
++    return b;
++}
++
++void lora_apply(int64_t layer, const float* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream) {
++    apply<float>(layer, x, ldx, n, y, ldy, stream);
++}
++
++void lora_apply_f16(int64_t layer, const uint16_t* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream) {
++    apply<uint16_t>(layer, x, ldx, n, y, ldy, stream);
++}
++
++}  // namespace strata::kernels
+diff --git a/engine/src/kernels/lora_parity.cpp b/engine/src/kernels/lora_parity.cpp
+new file mode 100644
+index 0000000..8cbc4d7
+--- /dev/null
++++ b/engine/src/kernels/lora_parity.cpp
+@@ -0,0 +1,315 @@
++// src/kernels/lora_parity.cpp - the LoRA kernels (strata/kernels/lora.hpp) against a host reference.
++//   1. y += B (A x) for 1, 3 and 8 tokens (the decode / verify launches), strided rows, against double precision.
++//   2. the same for 300 tokens (the prompt path's tiled products), fp32 and FP16 activations.
++//   3. switched off: y BITWISE unchanged, eager and replayed from a graph captured while on (the flag is read on
++//      the device); switched on again, the same graph adds the adapter again.
++//   4. a layer without an adapter is untouched; a captured call of more than kLoraCaptureTokens tokens throws.
++
++#include "strata/kernels/lora.hpp"
++#include "strata/kernels/f16_bits.hpp"
++
++#include <cuda_runtime.h>
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <stdexcept>
++#include <vector>
++
++namespace k = strata::kernels;
++
++namespace {
++
++int g_fail = 0;
++
++void ck(cudaError_t e, const char* w) {
++    if (e != cudaSuccess) {
++        std::fprintf(stderr, "CUDA error in %s: %s\n", w, cudaGetErrorString(e));
++        std::exit(2);
++    }
++}
++
++template <typename T>
++T* dalloc(size_t n) {
++    T* p = nullptr;
++    ck(cudaMalloc(&p, n * sizeof(T)), "malloc");
++    return p;
++}
++
++template <typename T>
++void up(T* d, const std::vector<T>& h) { ck(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), "up"); }
++template <typename T>
++std::vector<T> down(const T* d, size_t n) {
++    std::vector<T> h(n);
++    ck(cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost), "down");
++    return h;
++}
++
++void check(bool ok, const char* what) {
++    std::printf("  %-66s %s\n", what, ok ? "ok" : "FAIL");
++    if (!ok) ++g_fail;
++}
++
++// max |got - want| / max(1, |want|) over the n x n_out outputs
++double rel_err(const std::vector<float>& got, const std::vector<double>& want, int64_t n, int64_t n_out, int64_t ldy) {
++    double worst = 0.0;
++    for (int64_t t = 0; t < n; ++t)
++        for (int64_t o = 0; o < n_out; ++o) {
++            const double w = want[(size_t) (t * n_out + o)], g = got[(size_t) (t * ldy + o)];
++            worst = std::max(worst, std::fabs(g - w) / std::max(1.0, std::fabs(w)));
++        }
++    return worst;
++}
++
++}  // namespace
++
++int main() {
++    constexpr int64_t L = 8, NIN = 6144, NOUT = 2560, R = 50, RW = 80, R1 = 32, R2 = 48, LDX = NIN + 64, LDY = NOUT + 32;
++    constexpr int64_t kAdaptedLayer = 3, kUnadaptedLayer = 2, kWideRankLayer = 6, kStackedLayer = 7;
++    constexpr float kScale = 0.75f;
++    constexpr double kScale1 = 0.75, kAlpha1 = 32.0, kScale2 = -0.5, kAlpha2 = 32.0;
++    std::mt19937 rng(4321), rng2(8765);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++
++    std::vector<k::LoraLayerHost> layers((size_t) L);
++    k::LoraLayerHost& h = layers[(size_t) kAdaptedLayer];
++    h.rank = R; h.n_in = NIN; h.n_out = NOUT;
++    h.a.resize((size_t) (R * NIN));
++    h.b.resize((size_t) (NOUT * R));
++    for (float& v : h.a) v = nd(rng) * 0.02f;
++    for (float& v : h.b) v = nd(rng) * 0.05f * kScale;   // the loader folds the scale into B
++    layers[5] = h;                                       // a second adapted layer (5), kOff stays empty
++    k::LoraLayerHost& hw = layers[(size_t) kWideRankLayer];
++    hw.rank = RW; hw.n_in = NIN; hw.n_out = NOUT;
++    hw.a.resize((size_t) (RW * NIN));
++    hw.b.resize((size_t) (NOUT * RW));
++    for (float& v : hw.a) v = nd(rng2) * 0.02f;
++    for (float& v : hw.b) v = nd(rng2) * 0.05f * kScale;
++    std::vector<float> a1((size_t) (R1 * NIN)), b1((size_t) (NOUT * R1)), a2((size_t) (R2 * NIN)), b2((size_t) (NOUT * R2));
++    for (float& v : a1) v = nd(rng2) * 0.02f;
++    for (float& v : b1) v = nd(rng2) * 0.05f;
++    for (float& v : a2) v = nd(rng2) * 0.02f;
++    for (float& v : b2) v = nd(rng2) * 0.05f;
++    const float s1 = (float) (kScale1 * kAlpha1 / (double) R1);
++    const float s2 = (float) (kScale2 * kAlpha2 / (double) R2);
++    const bool stacked_ok = layers[(size_t) kStackedLayer].stack(NIN, NOUT, R1, s1, a1, b1) &&
++                            layers[(size_t) kStackedLayer].stack(NIN, NOUT, R2, s2, a2, b2);
++    std::string err;
++    if (!k::lora_upload(layers, err)) { std::fprintf(stderr, "lora_upload: %s\n", err.c_str()); return 2; }
++    check(k::lora().covers(kAdaptedLayer) && k::lora().covers(5) && k::lora().covers(kWideRankLayer) &&
++              k::lora().covers(kStackedLayer) && !k::lora().covers(kUnadaptedLayer) && !k::lora().covers(L),
++          "covers(): adapted layers only");
++    check(k::lora_enabled(), "starts on");
++
++    constexpr int64_t TMAX = 300;
++    std::vector<float> x((size_t) (TMAX * LDX)), y0((size_t) (TMAX * LDY));
++    for (float& v : x) v = nd(rng);
++    for (float& v : y0) v = nd(rng);
++    std::vector<uint16_t> x16(x.size());
++    for (size_t i = 0; i < x.size(); ++i) x16[i] = strata::kernels::f16_from_f32(x[i]);
++    float* dx = dalloc<float>(x.size());
++    uint16_t* dx16 = dalloc<uint16_t>(x16.size());
++    float* dy = dalloc<float>(y0.size());
++    up(dx, x);
++    up(dx16, x16);
++
++    auto add_ab = [&](std::vector<double>& out, const std::vector<float>& a, const std::vector<float>& b,
++                      int64_t r, double scale, int64_t n, bool f16) {
++        std::vector<double> hv((size_t) r);
++        for (int64_t t = 0; t < n; ++t) {
++            for (int64_t j = 0; j < r; ++j) {
++                double acc = 0.0;
++                for (int64_t i = 0; i < NIN; ++i) {
++                    const float xv = f16 ? strata::kernels::f32_from_f16(x16[(size_t) (t * LDX + i)]) : x[(size_t) (t * LDX + i)];
++                    acc += (double) a[(size_t) (j * NIN + i)] * xv;
++                }
++                hv[(size_t) j] = acc;
++            }
++            for (int64_t o = 0; o < NOUT; ++o) {
++                double acc = 0.0;
++                for (int64_t j = 0; j < r; ++j) acc += scale * (double) b[(size_t) (o * r + j)] * hv[(size_t) j];
++                out[(size_t) (t * NOUT + o)] += acc;
++            }
++        }
++    };
++    auto y0_rows = [&](int64_t n) {
++        std::vector<double> want((size_t) (n * NOUT));
++        for (int64_t t = 0; t < n; ++t)
++            for (int64_t o = 0; o < NOUT; ++o) want[(size_t) (t * NOUT + o)] = y0[(size_t) (t * LDY + o)];
++        return want;
++    };
++    auto reference = [&](int64_t n, bool f16) {
++        std::vector<double> want = y0_rows(n);
++        add_ab(want, h.a, h.b, R, 1.0, n, f16);
++        return want;
++    };
++    auto reference_wide = [&](int64_t n, bool f16) {
++        std::vector<double> want = y0_rows(n);
++        add_ab(want, hw.a, hw.b, RW, 1.0, n, f16);
++        return want;
++    };
++    auto reference_stack = [&](int64_t n, bool f16) {
++        std::vector<double> want = y0_rows(n);
++        add_ab(want, a1, b1, R1, kScale1 * kAlpha1 / (double) R1, n, f16);
++        add_ab(want, a2, b2, R2, kScale2 * kAlpha2 / (double) R2, n, f16);
++        return want;
++    };
++
++    std::printf("1-2. y += B (A x) against double precision\n");
++    for (const int64_t n : {1, 3, 8, 300}) {
++        for (const bool f16 : {false, true}) {
++            up(dy, y0);
++            if (f16) k::lora_apply_f16(kAdaptedLayer, dx16, LDX, n, dy, LDY, nullptr);
++            else k::lora_apply(kAdaptedLayer, dx, LDX, n, dy, LDY, nullptr);
++            ck(cudaDeviceSynchronize(), "apply");
++            const double e = rel_err(down(dy, y0.size()), reference(n, f16), n, NOUT, LDY);
++            char what[96];
++            std::snprintf(what, sizeof what, "%3lld tokens, %s x: rel err %.2e (< 1e-4)", (long long) n, f16 ? "fp16" : "fp32", e);
++            check(e < 1e-4, what);
++        }
++    }
++    {   // the padding columns past n_out are never written
++        up(dy, y0);
++        k::lora_apply(kAdaptedLayer, dx, LDX, 300, dy, LDY, nullptr);
++        const std::vector<float> got = down(dy, y0.size());
++        bool pad_ok = true;
++        for (int64_t t = 0; t < 300; ++t)
++            for (int64_t o = NOUT; o < LDY; ++o) pad_ok &= got[(size_t) (t * LDY + o)] == y0[(size_t) (t * LDY + o)];
++        check(pad_ok, "row padding untouched");
++    }
++
++    std::printf("3. the request switch\n");
++    cudaStream_t s = nullptr;
++    ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
++    cudaGraph_t graph = nullptr;
++    cudaGraphExec_t exec = nullptr;
++    ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "begin capture");
++    k::lora_apply(kAdaptedLayer, dx, LDX, 8, dy, LDY, s);
++    ck(cudaStreamEndCapture(s, &graph), "end capture");
++    ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
++
++    k::lora_set_enabled(false);
++    check(!k::lora_enabled(), "lora_set_enabled(false)");
++    for (const int64_t n : {1, 8, 300}) {
++        up(dy, y0);
++        k::lora_apply(kAdaptedLayer, dx, LDX, n, dy, LDY, nullptr);
++        k::lora_apply_f16(kAdaptedLayer, dx16, LDX, n, dy, LDY, nullptr);
++        ck(cudaDeviceSynchronize(), "apply off");
++        char what[96];
++        std::snprintf(what, sizeof what, "off, %3lld tokens: y bitwise unchanged", (long long) n);
++        check(std::memcmp(down(dy, y0.size()).data(), y0.data(), y0.size() * sizeof(float)) == 0, what);
++    }
++    up(dy, y0);
++    ck(cudaGraphLaunch(exec, s), "launch off");
++    ck(cudaStreamSynchronize(s), "sync off");
++    check(std::memcmp(down(dy, y0.size()).data(), y0.data(), y0.size() * sizeof(float)) == 0,
++          "off, the graph captured on: y bitwise unchanged");
++    k::lora_set_enabled(true);
++    up(dy, y0);
++    ck(cudaGraphLaunch(exec, s), "launch on");
++    ck(cudaStreamSynchronize(s), "sync on");
++    check(rel_err(down(dy, y0.size()), reference(8, false), 8, NOUT, LDY) < 1e-4, "on again, the same graph: the adapter");
++
++    {   // not a check: the cost per adapted layer, decode / verify windows and a prompt chunk
++        cudaEvent_t e0, e1;
++        ck(cudaEventCreate(&e0), "event");
++        ck(cudaEventCreate(&e1), "event");
++        for (const int64_t n : {1, 4, 8, 300}) {
++            for (int i = 0; i < 20; ++i) k::lora_apply(kAdaptedLayer, dx, LDX, n, dy, LDY, s);
++            ck(cudaEventRecord(e0, s), "record");
++            for (int i = 0; i < 500; ++i) k::lora_apply(kAdaptedLayer, dx, LDX, n, dy, LDY, s);
++            ck(cudaEventRecord(e1, s), "record");
++            ck(cudaEventSynchronize(e1), "timing");
++            float ms = 0.0f;
++            ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
++            std::printf("  timing: %lld tokens, %.1f us per call (rank %lld, %lld -> %lld)\n", (long long) n,
++                        1000.0f * ms / 500.0f, (long long) R, (long long) NIN, (long long) NOUT);
++        }
++        // as decode runs it: one graph of 48 adapted layers (layers 3 and 5 alternating), replayed
++        for (const int64_t n : {1, 8}) {
++            cudaGraph_t gg = nullptr;
++            cudaGraphExec_t ge = nullptr;
++            ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture 48");
++            for (int l = 0; l < 48; ++l) k::lora_apply(l % 2 ? 5 : kAdaptedLayer, dx, LDX, n, dy, LDY, s);
++            ck(cudaStreamEndCapture(s, &gg), "end 48");
++            ck(cudaGraphInstantiate(&ge, gg, 0), "instantiate 48");
++            for (int i = 0; i < 10; ++i) ck(cudaGraphLaunch(ge, s), "launch 48");
++            ck(cudaEventRecord(e0, s), "record");
++            for (int i = 0; i < 200; ++i) ck(cudaGraphLaunch(ge, s), "launch 48");
++            ck(cudaEventRecord(e1, s), "record");
++            ck(cudaEventSynchronize(e1), "timing 48");
++            float ms = 0.0f;
++            ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
++            std::printf("  timing: %lld tokens, a graph of 48 layers: %.1f us per replay (%.2f us per layer)\n", (long long) n,
++                        1000.0f * ms / 200.0f, 1000.0f * ms / 200.0f / 48.0f);
++            (void) cudaGraphExecDestroy(ge);
++            (void) cudaGraphDestroy(gg);
++        }
++        for (const int64_t n : {1, 8, 300}) {
++            for (int i = 0; i < 20; ++i) k::lora_apply(kWideRankLayer, dx, LDX, n, dy, LDY, s);
++            ck(cudaEventRecord(e0, s), "record");
++            for (int i = 0; i < 500; ++i) k::lora_apply(kWideRankLayer, dx, LDX, n, dy, LDY, s);
++            ck(cudaEventRecord(e1, s), "record");
++            ck(cudaEventSynchronize(e1), "timing wide");
++            float ms = 0.0f;
++            ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
++            std::printf("  timing: %lld tokens, %.1f us per call (rank %lld, %lld -> %lld)\n", (long long) n,
++                        1000.0f * ms / 500.0f, (long long) RW, (long long) NIN, (long long) NOUT);
++        }
++        (void) cudaEventDestroy(e0);
++        (void) cudaEventDestroy(e1);
++    }
++
++    std::printf("4. edges\n");
++    up(dy, y0);
++    k::lora_apply(kUnadaptedLayer, dx, LDX, 8, dy, LDY, nullptr);
++    k::lora_apply(kUnadaptedLayer, dx, LDX, 300, dy, LDY, nullptr);
++    ck(cudaDeviceSynchronize(), "apply unadapted");
++    check(std::memcmp(down(dy, y0.size()).data(), y0.data(), y0.size() * sizeof(float)) == 0, "a layer without an adapter: untouched");
++    bool threw = false;
++    ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "begin capture 2");
++    try { k::lora_apply(kAdaptedLayer, dx, LDX, k::kLoraCaptureTokens + 1, dy, LDY, s); } catch (const std::runtime_error&) { threw = true; }
++    cudaGraph_t g2 = nullptr;
++    (void) cudaStreamEndCapture(s, &g2);
++    if (g2) (void) cudaGraphDestroy(g2);
++    (void) cudaGetLastError();
++    check(threw, "captured call above kLoraCaptureTokens throws");
++    check(!layers[(size_t) kStackedLayer].stack(NIN, NOUT, k::kLoraMaxRank, 1.0f, {}, {}), "stack above kLoraMaxRank rejected");
++
++    std::printf("5. rank > 64 and stacked adapters\n");
++    for (const int64_t n : {1, 8, 300}) {
++        for (const bool f16 : {false, true}) {
++            up(dy, y0);
++            if (f16) k::lora_apply_f16(kWideRankLayer, dx16, LDX, n, dy, LDY, nullptr);
++            else k::lora_apply(kWideRankLayer, dx, LDX, n, dy, LDY, nullptr);
++            ck(cudaDeviceSynchronize(), "apply wide");
++            const double e = rel_err(down(dy, y0.size()), reference_wide(n, f16), n, NOUT, LDY);
++            char what[96];
++            std::snprintf(what, sizeof what, "rank %lld, %3lld tokens, %s x: rel err %.2e (< 1e-4)",
++                          (long long) RW, (long long) n, f16 ? "fp16" : "fp32", e);
++            check(e < 1e-4, what);
++        }
++    }
++    check(stacked_ok && layers[(size_t) kStackedLayer].rank == R1 + R2, "stacked rank is r1 + r2");
++    for (const int64_t n : {1, 8, 300}) {
++        for (const bool f16 : {false, true}) {
++            up(dy, y0);
++            if (f16) k::lora_apply_f16(kStackedLayer, dx16, LDX, n, dy, LDY, nullptr);
++            else k::lora_apply(kStackedLayer, dx, LDX, n, dy, LDY, nullptr);
++            ck(cudaDeviceSynchronize(), "apply stack");
++            const double e = rel_err(down(dy, y0.size()), reference_stack(n, f16), n, NOUT, LDY);
++            char what[96];
++            std::snprintf(what, sizeof what, "stacked (%lld + %lld), %3lld tokens, %s x: rel err %.2e (< 1e-4)",
++                          (long long) R1, (long long) R2, (long long) n, f16 ? "fp16" : "fp32", e);
++            check(e < 1e-4, what);
++        }
++    }
++
++    (void) cudaGraphExecDestroy(exec);
++    (void) cudaGraphDestroy(graph);
++    (void) cudaStreamDestroy(s);
++    std::printf(g_fail ? "lora_parity: %d FAILED\n" : "lora_parity: all ok\n", g_fail);
++    return g_fail ? 1 : 0;
++}
+diff --git a/engine/src/prefill/lora_lm_prefill_parity.cpp b/engine/src/prefill/lora_lm_prefill_parity.cpp
+new file mode 100644
+index 0000000..2d6c9b4
+--- /dev/null
++++ b/engine/src/prefill/lora_lm_prefill_parity.cpp
+@@ -0,0 +1,573 @@
++#include "strata/core/expert_cache.hpp"
++#include "strata/core/layout.hpp"
++#include "strata/core/native_dense.hpp"
++#include "strata/core/session.hpp"
++#include "strata/core/weights.hpp"
++#include "strata/kernels/cpu/expert_layout.hpp"
++#include "strata/kernels/cpu/native_expert.hpp"
++#include "strata/kernels/f16_bits.hpp"
++#include "strata/kernels/lora.hpp"
++#include "strata/prefill/prefill.hpp"
++#include "strata/quant/types.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <random>
++#include <set>
++#include <string>
++#include <vector>
++
++namespace fs = std::filesystem;
++
++namespace {
++
++int g_fail = 0;
++
++void set_env(const char* name, const char* value) {
++#if defined(_WIN32)
++    _putenv_s(name, value);
++#else
++    setenv(name, value, 1);
++#endif
++}
++
++void configure_compact_layer_major_env() {
++    set_env("STRATA_LM_HIP", "1");
++    set_env("STRATA_PREFILL_LAYER_MAJOR", "0");
++    set_env("STRATA_PREFILL_LM_MARGIN_MIB", "0");
++    set_env("STRATA_HC_Q8", "0");
++    set_env("STRATA_PREFILL_MMQ", "0");
++    set_env("STRATA_EXPERT_I8", "0");
++    set_env("STRATA_PF_STAGED_FO", "0");
++}
++
++void ck(cudaError_t e, const char* what) {
++    if (e != cudaSuccess) {
++        std::fprintf(stderr, "lora_lm_prefill_parity: %s: %s\n", what, cudaGetErrorString(e));
++        std::exit(2);
++    }
++}
++
++void check(bool ok, const std::string& what) {
++    std::printf("  %-74s %s\n", what.c_str(), ok ? "ok" : "FAIL");
++    if (!ok) ++g_fail;
++}
++
++uint16_t bf16_of(float f) {
++    uint32_t u = 0;
++    std::memcpy(&u, &f, 4);
++    return (uint16_t) (u >> 16);
++}
++
++struct TempDir {
++    fs::path path;
++    TempDir() {
++        path = fs::temp_directory_path() /
++               ("strata-lora-lm-prefill-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
++        fs::create_directories(path);
++    }
++    ~TempDir() {
++        std::error_code ec;
++        fs::remove_all(path, ec);
++    }
++};
++
++void fill_q2_0(uint8_t* dst, uint64_t elems, float scale, uint32_t seed) {
++    const uint64_t nb = elems / 64;
++    const uint16_t d = strata::kernels::f16_from_f32(scale);
++    for (uint64_t b = 0; b < nb; ++b) {
++        uint8_t* p = dst + b * 18;
++        std::memcpy(p, &d, 2);
++        for (int j = 0; j < 16; ++j) {
++            uint8_t q = 0;
++            for (int s = 0; s < 4; ++s) {
++                const uint32_t h = (seed * 2654435761u + (uint32_t) b * 40503u + (uint32_t) (4 * j + s) * 97u) >> 29;
++                q |= (uint8_t) ((h % 3u) << (2 * s));
++            }
++            p[2 + j] = q;
++        }
++    }
++}
++
++struct GgufMat {
++    std::string name;
++    uint64_t ne0 = 0, ne1 = 0;
++    float scale = 0.0f;
++    uint32_t seed = 0;
++};
++
++void write_q2_0_gguf(const fs::path& path, const std::vector<GgufMat>& mats) {
++    std::vector<uint8_t> hdr;
++    auto put = [&](const void* p, size_t n) { hdr.insert(hdr.end(), (const uint8_t*) p, (const uint8_t*) p + n); };
++    auto put32 = [&](uint32_t v) { put(&v, 4); };
++    auto put64 = [&](uint64_t v) { put(&v, 8); };
++    auto puts = [&](const std::string& s) { put64(s.size()); put(s.data(), s.size()); };
++    auto kv_u32 = [&](const std::string& k, uint32_t v) { puts(k); put32(4); put32(v); };
++    put32(0x46554747u);
++    put32(3);
++    put64(mats.size());
++    put64(7);
++    puts("general.architecture");
++    put32(8);
++    puts("qwen4exp");
++    const auto& cg = strata::core::kCompiledGeometry;
++    kv_u32("qwen4exp.block_count", (uint32_t) cg.n_layers);
++    kv_u32("qwen4exp.embedding_length", (uint32_t) cg.n_embd);
++    kv_u32("qwen4exp.expert_count", (uint32_t) cg.n_expert);
++    kv_u32("qwen4exp.expert_used_count", (uint32_t) cg.n_expert_used);
++    kv_u32("qwen4exp.attention.head_count", (uint32_t) cg.n_head);
++    kv_u32("qwen4exp.attention.head_count_kv", (uint32_t) cg.n_head_kv);
++    std::vector<uint64_t> offs, sizes;
++    uint64_t at = 0;
++    for (const auto& m : mats) {
++        const uint64_t bytes = (m.ne0 * m.ne1 / 64) * 18;
++        puts(m.name);
++        put32(2);
++        put64(m.ne0);
++        put64(m.ne1);
++        put32(static_cast<uint32_t>(strata::quant::Type::Q2_0));
++        put64(at);
++        offs.push_back(at);
++        sizes.push_back(bytes);
++        at = (at + bytes + 31) / 32 * 32;
++    }
++    const uint64_t data_start = (hdr.size() + 31) / 32 * 32;
++    hdr.resize((size_t) data_start, 0);
++    std::ofstream f(path, std::ios::binary | std::ios::trunc);
++    f.write((const char*) hdr.data(), (std::streamsize) hdr.size());
++    uint64_t pos = 0;
++    std::vector<uint8_t> buf, zeros(32, 0);
++    for (size_t i = 0; i < mats.size(); ++i) {
++        if (offs[i] > pos) {
++            f.write((const char*) zeros.data(), (std::streamsize) (offs[i] - pos));
++            pos = offs[i];
++        }
++        buf.resize((size_t) sizes[i]);
++        fill_q2_0(buf.data(), mats[i].ne0 * mats[i].ne1, mats[i].scale, mats[i].seed);
++        f.write((const char*) buf.data(), (std::streamsize) buf.size());
++        pos += sizes[i];
++    }
++}
++
++void write_fixture_pack(const fs::path& pack, const fs::path& shard, const strata::core::ModelGeometry& g,
++                        const strata::kernels::cpu::NativeFmt& efmt) {
++    fs::create_directories(pack);
++    std::vector<uint8_t> dense;
++    std::string idx_rows;
++    int tensors = 0;
++    uint64_t dst_pool = 0;
++    auto align256 = [](uint64_t x) { return (x + 255) / 256 * 256; };
++
++    auto add_s8_embd = [&](const std::string& name, int64_t ne0, int64_t ne1) {
++        const uint64_t src_off = align256(dense.size());
++        dense.resize((size_t) src_off, 0);
++        const uint64_t codes_b = (uint64_t) (ne0 * ne1);
++        const uint64_t scales_b = (uint64_t) ((ne0 / 32) * ne1 * 4);
++        const uint64_t total_b = codes_b + scales_b;
++        const size_t base = dense.size();
++        dense.resize(base + (size_t) total_b);
++        for (uint64_t i = 0; i < codes_b; ++i)
++            dense[base + (size_t) i] = (uint8_t) (int8_t) (((i * 37 + i / 256 * 13) % 63) - 31);
++        const float sc = 0.025f;
++        for (uint64_t i = 0; i < scales_b / 4; ++i)
++            std::memcpy(dense.data() + base + (size_t) codes_b + (size_t) (i * 4), &sc, 4);
++        const uint64_t dst_off = dst_pool;
++        dst_pool = align256(dst_pool + total_b);
++        idx_rows += name + " 0 0 " + std::to_string(src_off) + " " + std::to_string(total_b) + " " +
++                    std::to_string(dst_off) + " " + std::to_string(total_b) + " " + std::to_string(ne0) + " " +
++                    std::to_string(ne1) + " 8 0 32 0 0 " + std::to_string(codes_b) + " " + std::to_string(scales_b) +
++                    " 0 0 0\n";
++        ++tensors;
++    };
++
++    auto add_bf16 = [&](const std::string& name, int64_t ne0, int64_t ne1, float scale, float bias, uint32_t seed) {
++        const uint64_t elems = (uint64_t) ne0 * (uint64_t) (ne1 > 0 ? ne1 : 1);
++        const uint64_t bytes = elems * 2;
++        const uint64_t src_off = align256(dense.size());
++        dense.resize((size_t) src_off, 0);
++        const size_t base = dense.size();
++        dense.resize(base + (size_t) bytes);
++        for (uint64_t i = 0; i < elems; ++i) {
++            const int v = (int) (((seed * 2654435761u + (uint32_t) i * 2246822519u) >> 24) % 65) - 32;
++            const uint16_t h = bf16_of(bias + (float) v * scale);
++            std::memcpy(dense.data() + base + (size_t) (i * 2), &h, 2);
++        }
++        const uint64_t dst_off = dst_pool;
++        dst_pool = align256(dst_pool + bytes);
++        idx_rows += name + " 0 4 " + std::to_string(src_off) + " " + std::to_string(bytes) + " " +
++                    std::to_string(dst_off) + " " + std::to_string(bytes) + " " + std::to_string(ne0) + " " +
++                    std::to_string(ne1) + " 0 0 1 0 0 0 0 0 0 0\n";
++        ++tensors;
++    };
++
++    auto add_f32 = [&](const std::string& name, int64_t ne0, int64_t ne1, float scale, float bias, uint32_t seed) {
++        const uint64_t elems = (uint64_t) ne0 * (uint64_t) (ne1 > 0 ? ne1 : 1);
++        const uint64_t bytes = elems * 4;
++        const uint64_t src_off = align256(dense.size());
++        dense.resize((size_t) src_off, 0);
++        const size_t base = dense.size();
++        dense.resize(base + (size_t) bytes);
++        for (uint64_t i = 0; i < elems; ++i) {
++            const int v = (int) (((seed * 2654435761u + (uint32_t) i * 3266489917u) >> 24) % 65) - 32;
++            const float f = bias + (float) v * scale;
++            std::memcpy(dense.data() + base + (size_t) (i * 4), &f, 4);
++        }
++        const uint64_t dst_off = dst_pool;
++        dst_pool = align256(dst_pool + bytes);
++        idx_rows += name + " 0 2 " + std::to_string(src_off) + " " + std::to_string(bytes) + " " +
++                    std::to_string(dst_off) + " " + std::to_string(bytes) + " " + std::to_string(ne0) + " " +
++                    std::to_string(ne1) + " 0 0 1 0 0 0 0 0 0 0\n";
++        ++tensors;
++    };
++
++    std::vector<GgufMat> mats;
++    auto add_native = [&](const std::string& name, int64_t ne0, int64_t ne1, float scale, uint32_t seed) {
++        idx_rows += name + " 0 0 0 0 0 0 " + std::to_string(ne0) + " " + std::to_string(ne1) +
++                    " 4 0 32 0 0 0 0 0 0 0\n";
++        ++tensors;
++        mats.push_back({name, (uint64_t) ne0, (uint64_t) ne1, scale, seed});
++    };
++
++    add_s8_embd("token_embd.weight", g.n_embd, g.n_vocab);
++    for (int64_t l = 0; l < g.n_layers; ++l) {
++        const std::string p = "blk." + std::to_string(l) + ".";
++        const uint32_t ls = (uint32_t) (l * 97 + 11);
++        add_bf16(p + "hc_attn_down.weight", g.hc_dim(), g.hc_lr, 0.0004f, 0.0f, ls + 1);
++        add_bf16(p + "hc_attn_up.weight", g.hc_lr, g.hc_dim(), 0.0008f, 0.0f, ls + 2);
++        add_bf16(p + "hc_attn_inject.weight", g.hc_dim(), g.hc, 0.0005f, 0.0f, ls + 3);
++        add_bf16(p + "hc_ffn_down.weight", g.hc_dim(), g.hc_lr, 0.0004f, 0.0f, ls + 4);
++        add_bf16(p + "hc_ffn_up.weight", g.hc_lr, g.hc_dim(), 0.0008f, 0.0f, ls + 5);
++        add_bf16(p + "hc_ffn_inject.weight", g.hc_dim(), g.hc, 0.0005f, 0.0f, ls + 6);
++        add_bf16(p + "ffn_gate_inp.weight", g.n_embd, g.n_expert, 0.002f, 0.0f, ls + 7);
++        add_bf16(p + "ffn_gate_inp_shexp.weight", g.n_embd, 0, 0.001f, 0.0f, ls + 8);
++        add_f32(p + "hc_attn_norm.weight", g.hc_dim(), 0, 0.002f, 1.0f, ls + 9);
++        add_f32(p + "hc_ffn_norm.weight", g.hc_dim(), 0, 0.002f, 1.0f, ls + 10);
++        add_native(p + "ffn_gate_shexp.weight", g.n_embd, g.n_ff, 0.003f, ls + 11);
++        add_native(p + "ffn_up_shexp.weight", g.n_embd, g.n_ff, 0.003f, ls + 12);
++        add_native(p + "ffn_down_shexp.weight", g.n_ff, g.n_embd, 0.004f, ls + 13);
++        if (!strata::core::is_qsa_layer(g, l)) {
++            add_native(p + "attn_qkv.weight", g.n_embd, g.ssm_conv_channels, 0.003f, ls + 20);
++            add_native(p + "attn_gate.weight", g.n_embd, g.ssm_value_dim, 0.003f, ls + 21);
++            add_native(p + "ssm_out.weight", g.ssm_value_dim, g.n_embd, 0.003f, ls + 22);
++            add_f32(p + "ssm_conv1d.weight", g.ssm_d_conv, g.ssm_conv_channels, 0.005f, 0.0f, ls + 23);
++            add_bf16(p + "ssm_alpha.weight", g.n_embd, g.ssm_v_heads, 0.001f, 0.0f, ls + 24);
++            add_bf16(p + "ssm_beta.weight", g.n_embd, g.ssm_v_heads, 0.001f, 0.0f, ls + 25);
++            add_f32(p + "ssm_a", g.ssm_v_heads, 0, 0.0f, -0.5f, ls + 26);
++            add_f32(p + "ssm_dt.bias", g.ssm_v_heads, 0, 0.0f, -1.0f, ls + 27);
++            add_f32(p + "ssm_norm.weight", g.ssm_state_size, 0, 0.002f, 1.0f, ls + 28);
++        } else {
++            add_native(p + "attn_q.weight", g.n_embd, 2 * g.n_head * g.head_dim, 0.003f, ls + 30);
++            add_native(p + "attn_k.weight", g.n_embd, g.n_head_kv * g.head_dim, 0.003f, ls + 31);
++            add_native(p + "attn_v.weight", g.n_embd, g.n_head_kv * g.head_dim, 0.003f, ls + 32);
++            add_native(p + "attn_output.weight", g.n_head * g.head_dim, g.n_embd, 0.003f, ls + 33);
++            add_bf16(p + "indexer.q_proj.weight", g.n_embd, g.idx_q_heads * g.idx_key_dim, 0.001f, 0.0f, ls + 34);
++            add_bf16(p + "indexer.k_proj.weight", g.n_embd, g.idx_key_dim, 0.001f, 0.0f, ls + 35);
++            add_f32(p + "attn_q_norm.weight", g.head_dim, 0, 0.002f, 1.0f, ls + 36);
++            add_f32(p + "attn_k_norm.weight", g.head_dim, 0, 0.002f, 1.0f, ls + 37);
++            add_f32(p + "indexer.q_norm.weight", g.idx_key_dim, 0, 0.002f, 1.0f, ls + 38);
++            add_f32(p + "indexer.k_norm.weight", g.idx_key_dim, 0, 0.002f, 1.0f, ls + 39);
++        }
++    }
++
++    const std::string hdr = "# align 256 pool " + std::to_string(dst_pool) + " tensors " + std::to_string(tensors) + "\n";
++    std::ofstream(pack / "index.txt", std::ios::binary) << hdr << idx_rows;
++    std::ofstream(pack / "dense.bin", std::ios::binary).write((const char*) dense.data(), (std::streamsize) dense.size());
++    write_q2_0_gguf(shard, mats);
++
++    const uint64_t etotal = (uint64_t) (g.n_layers * g.n_expert) * efmt.bytes;
++    const std::string q2_type = std::to_string(static_cast<int>(strata::quant::Type::Q2_0));
++    std::string ne = "# strata native experts v4: (n_expert " + std::to_string(g.n_expert) + ", total " +
++                     std::to_string(etotal) + ")\n";
++    for (int64_t l = 0; l < g.n_layers; ++l)
++        ne += std::to_string(l) + " " + q2_type + " " + q2_type + " " +
++              std::to_string((uint64_t) (l * g.n_expert) * efmt.bytes) + " " + std::to_string(efmt.bytes) + " 0 0 0\n";
++    std::ofstream(pack / "native_experts.txt", std::ios::binary) << ne;
++}
++
++double max_rel_diff(const std::vector<float>& a, const std::vector<float>& b) {
++    if (a.size() != b.size() || a.empty()) return 1e9;
++    double worst = 0.0;
++    for (size_t i = 0; i < a.size(); ++i) {
++        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return 1e9;
++        const double denom = std::max({1.0, (double) std::fabs(a[i]), (double) std::fabs(b[i])});
++        worst = std::max(worst, (double) std::fabs(a[i] - b[i]) / denom);
++    }
++    return worst;
++}
++
++bool all_finite_nonzero(const std::vector<float>& v) {
++    if (v.empty()) return false;
++    double norm = 0.0;
++    for (float x : v) {
++        if (!std::isfinite(x)) return false;
++        norm += (double) x * x;
++    }
++    return norm > 1e-6;
++}
++
++}
++
++int main() {
++    configure_compact_layer_major_env();
++
++    int devices = 0;
++    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
++        std::printf("lora_lm_prefill_parity: no GPU, skipped\n");
++        return 77;
++    }
++    ck(cudaSetDevice(0), "set device");
++
++    strata::core::ModelGeometry g = strata::core::kCompiledGeometry;
++    g.n_layers = 4;
++    g.n_expert = 10;
++    g.n_vocab = 256;
++
++    std::string err;
++    strata::kernels::cpu::NativeFmt efmt;
++    if (!strata::kernels::cpu::native_fmt(static_cast<int>(strata::quant::Type::Q2_0),
++                                          static_cast<int>(strata::quant::Type::Q2_0), g.n_embd, g.n_ff, efmt, err)) {
++        std::fprintf(stderr, "native_fmt: %s\n", err.c_str());
++        return 2;
++    }
++
++    TempDir tmp;
++    const fs::path pack = tmp.path / "pack";
++    const fs::path shard = tmp.path / "shard.gguf";
++    write_fixture_pack(pack, shard, g, efmt);
++
++    if (!strata::kernels::cpu::expert_layout_load(pack.string(), g.n_layers, g.n_expert, err)) {
++        std::fprintf(stderr, "expert_layout_load: %s\n", err.c_str());
++        return 2;
++    }
++
++    std::set<std::string> skip;
++    const std::vector<std::string> shards{shard.string()};
++    if (!strata::core::NativeDense::served_names(shards, false, skip, err)) {
++        std::fprintf(stderr, "served_names: %s\n", err.c_str());
++        return 2;
++    }
++    uint64_t pool_bytes = 0;
++    if (!strata::core::WeightTable::pool_bytes(pack.string(), pool_bytes, err, &skip)) {
++        std::fprintf(stderr, "pool_bytes: %s\n", err.c_str());
++        return 2;
++    }
++    void* wt_arena = nullptr;
++    ck(cudaMalloc(&wt_arena, pool_bytes ? pool_bytes : 256), "wt_arena");
++    strata::core::WeightTable wt;
++    strata::core::NativeDense dense;
++    if (!wt.load(pack.string(), wt_arena, pool_bytes ? pool_bytes : 256, err, &skip) ||
++        !dense.load(shards, wt, err, false) ||
++        !strata::core::check_all(wt, g, err)) {
++        std::fprintf(stderr, "weights load/check: %s\n", err.c_str());
++        return 2;
++    }
++
++    const int64_t total_experts = g.n_layers * g.n_expert;
++    std::vector<int64_t> slot_bytes((size_t) total_experts, (int64_t) efmt.bytes);
++    strata::core::ExpertCache cache;
++    if (!cache.open_sized(slot_bytes, g.n_layers, g.n_expert, err)) {
++        std::fprintf(stderr, "cache.open_sized: %s\n", err.c_str());
++        return 2;
++    }
++    std::vector<int32_t> host_res((size_t) total_experts, -1);
++    std::vector<uint8_t> eblob((size_t) efmt.bytes);
++    for (int64_t l = 0; l < g.n_layers; ++l) {
++        for (int64_t e = 0; e < g.n_expert; ++e) {
++            const int32_t slot = cache.admit(l, e);
++            const uint32_t es = (uint32_t) (l * 101 + e * 17 + 3);
++            fill_q2_0(eblob.data(), (uint64_t) (g.n_embd * g.n_ff), 0.004f, es);
++            fill_q2_0(eblob.data() + efmt.up_off, (uint64_t) (g.n_embd * g.n_ff), 0.004f, es + 1);
++            fill_q2_0(eblob.data() + efmt.down_off, (uint64_t) (g.n_ff * g.n_embd), 0.006f, es + 2);
++            if (slot < 0 || !cache.fill_slot_blocking(slot, eblob.data(), err, (int64_t) efmt.bytes)) {
++                std::fprintf(stderr, "cache.fill_slot: %s\n", err.c_str());
++                return 2;
++            }
++            host_res[(size_t) (l * g.n_expert + e)] = slot;
++        }
++    }
++
++    constexpr int64_t kMaxCells = 128, kChunk = 32;
++    const uint64_t ss_bytes = strata::core::session_bytes(g, kMaxCells, g.n_expert_used);
++    void *ss0_mem = nullptr, *ss1_mem = nullptr;
++    ck(cudaMalloc(&ss0_mem, ss_bytes), "ss0_mem");
++    ck(cudaMalloc(&ss1_mem, ss_bytes), "ss1_mem");
++    strata::core::SessionState ss0, ss1;
++    if (!strata::core::session_init(g, kMaxCells, g.n_expert_used, ss0_mem, ss0) ||
++        !strata::core::session_init(g, kMaxCells, g.n_expert_used, ss1_mem, ss1)) {
++        std::fprintf(stderr, "session_init failed\n");
++        return 2;
++    }
++
++    cudaStream_t stream = nullptr;
++    ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
++
++    const uint64_t pf_bytes = strata::prefill::Prefill::bytes_needed(g, ss0, kChunk, false);
++    void* pf_mem = nullptr;
++    ck(cudaMalloc(&pf_mem, pf_bytes), "pf_mem");
++    strata::prefill::Prefill pf;
++    if (!pf.init(wt, g, ss0, nullptr, &cache, host_res.data(), kChunk, stream, err, pf_mem, pf_bytes)) {
++        std::fprintf(stderr, "Prefill::init: %s\n", err.c_str());
++        return 2;
++    }
++
++    std::mt19937 rng(2026);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    std::vector<strata::kernels::LoraLayerHost> lora_layers((size_t) g.n_layers);
++    constexpr int64_t kRank = 16;
++    for (int64_t l : {0, 2, 3}) {
++        auto& h = lora_layers[(size_t) l];
++        h.rank = kRank;
++        h.n_in = strata::core::is_qsa_layer(g, l) ? g.n_head * g.head_dim : g.ssm_value_dim;
++        h.n_out = g.n_embd;
++        h.a.resize((size_t) (h.rank * h.n_in));
++        h.b.resize((size_t) (h.n_out * h.rank));
++        for (float& v : h.a) v = nd(rng) * 0.025f;
++        for (float& v : h.b) v = nd(rng) * 0.06f;
++    }
++    if (!strata::kernels::lora_upload(lora_layers, err)) {
++        std::fprintf(stderr, "lora_upload: %s\n", err.c_str());
++        return 2;
++    }
++
++    const uint64_t alloc_bytes = (pool_bytes ? pool_bytes : 256) + dense.allocated_bytes() + (uint64_t) cache.bytes() +
++                                 2 * ss_bytes + pf_bytes + strata::kernels::lora_device_bytes();
++    const double alloc_mib = (double) alloc_bytes / (1024.0 * 1024.0);
++    std::printf("lora_lm_prefill_parity: 4 layers (3 GDN + 1 QSA), 10 experts, %.1f MiB test device allocation\n", alloc_mib);
++    check(alloc_mib < 500.0, "test device allocation < 500 MiB");
++
++    const int64_t D = g.hc_dim();
++    std::vector<float> captured;
++    pf.on_chunk = [&](const float* R_rows, int64_t T, int64_t, std::string&) {
++        const size_t base = captured.size();
++        captured.resize(base + (size_t) (T * D));
++        ck(cudaMemcpy(captured.data() + base, R_rows, (size_t) (T * D) * sizeof(float), cudaMemcpyDeviceToHost), "copy R");
++        return true;
++    };
++
++    const std::vector<int64_t> prompt0 = {5, 11, 23, 37, 41, 59, 73, 89, 101, 113, 131, 149, 167, 181, 199, 211};
++    const std::vector<int64_t> prompt1 = {7, 19, 31, 47, 61, 79, 97, 109, 127, 151, 173, 193};
++
++    auto run_chunk = [&](bool lora_on, const std::vector<int64_t>& toks) {
++        strata::kernels::lora_set_enabled(lora_on);
++        strata::core::session_zero(ss0, g, nullptr, stream);
++        ck(cudaStreamSynchronize(stream), "zero ss0");
++        captured.clear();
++        if (!pf.run(toks.data(), (int64_t) toks.size(), 0, err)) {
++            std::fprintf(stderr, "Prefill::run: %s\n", err.c_str());
++            std::exit(2);
++        }
++        return captured;
++    };
++
++    auto run_lm = [&](bool lora_on, const std::vector<int64_t>& toks) {
++        strata::kernels::lora_set_enabled(lora_on);
++        strata::core::session_zero(ss0, g, nullptr, stream);
++        ck(cudaStreamSynchronize(stream), "zero ss0");
++        captured.clear();
++        strata::prefill::Prefill::Seg seg;
++        seg.tokens = toks.data();
++        seg.n = (int64_t) toks.size();
++        seg.pos0 = 0;
++        if (!pf.run_multi({seg}, err)) {
++            std::fprintf(stderr, "Prefill::run_multi: %s\n", err.c_str());
++            std::exit(2);
++        }
++        return captured;
++    };
++
++    const uint64_t gdn_floats = (uint64_t) g.n_gdn_layers() *
++                                ((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
++                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1));
++    auto read_gdn = [&](const strata::core::SessionState& s) {
++        std::vector<float> out((size_t) gdn_floats);
++        ck(cudaMemcpy(out.data(), s.gdn_state, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "copy gdn");
++        return out;
++    };
++
++    const std::vector<float> R_chunk_off = run_chunk(false, prompt0);
++    const std::vector<float> R_lm_off = run_lm(false, prompt0);
++    const std::vector<float> R_chunk_on = run_chunk(true, prompt0);
++    const std::vector<float> R_lm_on = run_lm(true, prompt0);
++
++    const double d_off = max_rel_diff(R_lm_off, R_chunk_off);
++    const double d_effect = max_rel_diff(R_chunk_on, R_chunk_off);
++    const double d_on = max_rel_diff(R_lm_on, R_chunk_on);
++    const double d_lm_shift = max_rel_diff(R_lm_on, R_lm_off);
++
++    check(all_finite_nonzero(R_chunk_off), "R_chunk_off finite and non-zero");
++    {
++        char buf[128];
++        std::snprintf(buf, sizeof buf, "LoRA off: R_lm_off vs R_chunk_off max rel diff %.2e (< 1e-3)", d_off);
++        check(d_off < 1e-3, buf);
++    }
++    {
++        char buf[128];
++        std::snprintf(buf, sizeof buf, "LoRA on (chunk-major): R_chunk_on vs R_chunk_off shift %.2e (> 1e-2)", d_effect);
++        check(d_effect > 1e-2, buf);
++    }
++    {
++        char buf[128];
++        std::snprintf(buf, sizeof buf, "LoRA on (layer-major): R_lm_on vs R_chunk_on diff %.2e (< 1e-3; vs off %.2e)",
++                      d_on, d_lm_shift);
++        check(d_on < 1e-3, buf);
++    }
++
++    (void) run_chunk(false, prompt1);
++    const std::vector<float> gdn1_chunk_off = read_gdn(ss0);
++    (void) run_chunk(true, prompt1);
++    const std::vector<float> gdn1_chunk_on = read_gdn(ss0);
++
++    strata::kernels::lora_set_enabled(true);
++    strata::core::session_zero(ss0, g, nullptr, stream);
++    strata::core::session_zero(ss1, g, nullptr, stream);
++    ck(cudaStreamSynchronize(stream), "zero ss0/ss1");
++    captured.clear();
++    strata::prefill::Prefill::Seg s0{prompt0.data(), (int64_t) prompt0.size(), 0, {&ss0}};
++    strata::prefill::Prefill::Seg s1{prompt1.data(), (int64_t) prompt1.size(), 0, {&ss1}};
++    if (!pf.run_multi({s0, s1}, err)) {
++        std::fprintf(stderr, "Prefill::run_multi (2 prompts): %s\n", err.c_str());
++        return 2;
++    }
++    const std::vector<float> R_multi0 = captured;
++    const std::vector<float> gdn1_multi = read_gdn(ss1);
++
++    const double d_m0 = max_rel_diff(R_multi0, R_chunk_on);
++    const double d_g1_on = max_rel_diff(gdn1_multi, gdn1_chunk_on);
++    const double d_g1_off = max_rel_diff(gdn1_multi, gdn1_chunk_off);
++    {
++        char buf[128];
++        std::snprintf(buf, sizeof buf, "2-prompt co-read seg 0: R vs R_chunk_on diff %.2e (< 1e-3)", d_m0);
++        check(d_m0 < 1e-3, buf);
++    }
++    {
++        char buf[128];
++        std::snprintf(buf, sizeof buf, "2-prompt co-read seg 1: GDN state vs on %.2e (< 1e-3; vs off %.2e)",
++                      d_g1_on, d_g1_off);
++        check(d_g1_on < 1e-3 && d_g1_off > 1e-3, buf);
++    }
++
++    pf.reset();
++    (void) cudaFree(pf_mem);
++    strata::core::session_release(ss0);
++    strata::core::session_release(ss1);
++    delete[] ss0.qsa_states;
++    delete[] ss1.qsa_states;
++    (void) cudaStreamDestroy(stream);
++    (void) cudaFree(ss0_mem);
++    (void) cudaFree(ss1_mem);
++    cache.close();
++    dense.release();
++    (void) cudaFree(wt_arena);
++
++    std::printf(g_fail ? "lora_lm_prefill_parity: %d FAILED\n" : "lora_lm_prefill_parity: all ok\n", g_fail);
++    return g_fail ? 1 : 0;
++}
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index bee1e17..6ddca65 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -70,6 +70,7 @@
+ #ifdef STRATA_WITH_LOOP
+ #include "strata/kernels/loop_adapter.hpp"
+ #endif
++#include "strata/kernels/lora.hpp"
+ #include "strata/kernels/kv_q4.hpp"
+ #include "strata/core/layer.hpp"
+ #include "strata/core/native_dense.hpp"
+@@ -5682,7 +5683,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
+ #ifdef STRATA_WITH_LOOP
+                         if (loop_on) strata::kernels::loop_lora_add_f16(m.y_h, (int) (ld_y ? ld_y : ZV), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kGdnOut, (int) T, m.cs);
++                        strata::kernels::lora_apply_f16(l, m.y_h, ld_y ? ld_y : ZV, T, m.bo, 0, m.cs);   // --lora (y_h: the normalized y)
+                     }
++#else
++                    if (!kva_state_only)
++                        strata::kernels::lora_apply_f16(l, m.y_h, ld_y ? ld_y : ZV, T, m.bo, 0, m.cs);   // --lora (y_h: the normalized y)
+ #endif
+                     ++gdn_index;
+                     if (kva_state_only) {
+@@ -6070,6 +6075,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+ #ifdef STRATA_WITH_LOOP
+                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
+ #endif
++                    strata::kernels::lora_apply_f16(l, m.attn_h, ld_a ? ld_a : ZV, T, m.bo, 0, m.cs);   // --lora
+                     ++qsa_index;
+                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
+                 } else {
+@@ -10188,6 +10194,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
+                         pt.mark(kPfGdnOut, cs);
+                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
++                        strata::kernels::lora_apply_f16(l, m.y_h, ZV, T, m.bo, 0, cs);
+                         ++gdn_index;
+                     } else if (half == 0) {
+                         // ======================= QSA (run_impl's, without its debug dumps) =======================
+@@ -10321,6 +10328,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+                         pt.mark(kPfQsa, cs);
+                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
++                        strata::kernels::lora_apply_f16(l, m.attn_h, ZV, T, m.bo, 0, cs);
+                         ++qsa_index;
+                     } else {
+                         // ======================= the FFN half: router + shared expert now, the experts later =========
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index deecc87..724bd2b 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -172,6 +172,8 @@
+ #ifdef STRATA_WITH_LOOP
+ #include "strata/kernels/loop_adapter.hpp"
+ #endif
++#include "strata/kernels/lora.hpp"
++#include "strata/artifact/dequant.hpp"
+ #include "strata/core/progress.hpp"
+ #include "strata/core/stream_watch.hpp"
+ #include "strata/core/gpu_pause_time.hpp"
+@@ -1248,6 +1250,9 @@ struct Options {
+     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
+     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
+ #endif
++    /// LoRA adapters on the mixers' output projections (strata/kernels/lora.hpp), llama.cpp's `--lora FILE` /
++    /// `--lora-scaled FILE:SCALE` adapter GGUFs, summed.  None by default; --serve switches them per request.
++    std::vector<std::pair<std::string, float>> lora_files;
+ };
+ 
+ void usage() {
+@@ -1436,6 +1441,8 @@ void usage() {
+                  "  --loop-cd-thinking   opt-in: gate LoopCD-Hidden to active <think>...</think> spans only\n"
+                  "  --loop-cd-think-ids START END  <think> and </think> token IDs (default 248068 248069; implies --loop-cd-thinking)\n"
+ #endif
++                 "  --lora FILE / --lora-scaled FILE:SCALE[,...]  a LoRA adapter GGUF (llama.cpp's format) on the\n"
++                 "                       ssm_out / attn_output projections.  --serve: requests switch it (lora=0|1)\n"
+                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
+                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
+                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
+@@ -2995,6 +3002,117 @@ static bool pcie_auto_split_ok() {
+ #endif
+ }
+ 
++// --lora / --lora-scaled: llama.cpp's `llama_adapter_lora_init` for the projections the engine adapts (every
++// file's `blk.<l>.{ssm_out,attn_output}.weight.lora_{a,b}`, B times scale * alpha / rank, several files' ranks
++// stacked), into the tables `lora_upload` takes.  A tensor the engine does not adapt is an error: running part of
++// an adapter would give neither model.  `summary` is what INFO reports; `digest` identifies the uploaded tables.
++bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g, std::string& summary, uint64_t& digest,
++                        std::string& err) {
++    const int64_t L = g.n_layers, N = g.n_embd;
++    std::vector<strata::kernels::LoraLayerHost> layers((size_t) L);
++    auto f32_of = [&](const strata::GgufFile& f, const strata::TensorInfo& t, std::vector<float>& out) -> bool {
++        const uint8_t* p = f.tensor_data(t);
++        out.resize((size_t) t.elements());
++        if (t.type == 0) {
++            std::memcpy(out.data(), p, out.size() * sizeof(float));
++        } else if (t.type == 1 || t.type == 30) {   // F16, BF16
++            for (size_t i = 0; i < out.size(); ++i) {
++                uint16_t h;
++                std::memcpy(&h, p + 2 * i, 2);
++                out[i] = t.type == 1 ? strata::fp16_to_fp32(h) : strata::bf16_to_fp32(h);
++            }
++        } else {
++            err = t.name + ": " + t.type_name() + " (f32, f16 or bf16 only)";
++            return false;
++        }
++        return true;
++    };
++    for (const auto& [path, scale] : o.lora_files) {
++        try {
++            strata::GgufFile f(path);
++            const strata::MetaValue* type = f.get("general.type");
++            const strata::MetaValue* atype = f.get("adapter.type");
++            if (type == nullptr || type->s != "adapter" || atype == nullptr || atype->s != "lora") {
++                err = path + ": not a LoRA adapter GGUF (general.type 'adapter', adapter.type 'lora')";
++                return false;
++            }
++            const strata::MetaValue* arch = f.get("general.architecture");
++            if (arch != nullptr && arch->s != "qwen4exp") {
++                err = path + ": made for '" + arch->s + "', not qwen4exp";
++                return false;
++            }
++            const strata::MetaValue* am = f.get("adapter.lora.alpha");
++            const double alpha = am != nullptr && am->is_num() ? am->num() : 0.0;
++            std::map<std::string, std::pair<const strata::TensorInfo*, const strata::TensorInfo*>> pairs;
++            for (const strata::TensorInfo& t : f.tensors()) {
++                const bool is_a = t.name.size() > 7 && t.name.compare(t.name.size() - 7, 7, ".lora_a") == 0;
++                const bool is_b = t.name.size() > 7 && t.name.compare(t.name.size() - 7, 7, ".lora_b") == 0;
++                if (!is_a && !is_b) { err = path + ": unexpected tensor " + t.name; return false; }
++                auto& pr = pairs[t.name.substr(0, t.name.size() - 7)];
++                (is_a ? pr.first : pr.second) = &t;
++            }
++            if (pairs.empty()) { err = path + ": no lora_a / lora_b tensors"; return false; }
++            for (const auto& [base, pr] : pairs) {
++                if (pr.first == nullptr || pr.second == nullptr) { err = path + ": " + base + " lacks lora_a or lora_b"; return false; }
++                long l = -1;
++                char which[32] = {};
++                if (std::sscanf(base.c_str(), "blk.%ld.%31[a-z_].weight", &l, which) != 2 || l < 0 || l >= L ||
++                    base != "blk." + std::to_string(l) + "." + which + ".weight") {
++                    err = path + ": " + base + ": not a layer of this model";
++                    return false;
++                }
++                const bool qsa = strata::core::is_qsa_layer(g, l);
++                const std::string want = qsa ? "attn_output" : "ssm_out";
++                if (want != which) {
++                    err = path + ": " + base + ": the engine adapts only blk." + std::to_string(l) + "." + want + ".weight";
++                    return false;
++                }
++                const int64_t n_in = qsa ? g.n_head * g.head_dim : g.ssm_value_dim;
++                const strata::TensorInfo &ta = *pr.first, &tb = *pr.second;
++                // llama.cpp's shapes: lora_a ne = [n_in, r], lora_b ne = [r, n_out]
++                if (ta.shape.size() != 2 || tb.shape.size() != 2 || (int64_t) ta.shape[0] != n_in ||
++                    (int64_t) tb.shape[1] != N || ta.shape[1] != tb.shape[0] || ta.shape[1] == 0) {
++                    err = path + ": " + base + ": lora_a must be [" + std::to_string((long long) n_in) + ", r] and lora_b [r, " +
++                          std::to_string((long long) N) + "]";
++                    return false;
++                }
++                const int64_t r = (int64_t) ta.shape[1];
++                std::vector<float> a, b;
++                if (!f32_of(f, ta, a) || !f32_of(f, tb, b)) { err = path + ": " + err; return false; }
++                const float s = (float) (alpha != 0.0 ? scale * alpha / (double) r : scale);
++                strata::kernels::LoraLayerHost& h = layers[(size_t) l];
++                if (!h.stack(n_in, N, r, s, a, b)) {
++                    err = base + ": the summed rank is above " + std::to_string((long long) strata::kernels::kLoraMaxRank);
++                    return false;
++                }
++            }
++        } catch (const std::exception& e) {
++            err = e.what();
++            return false;
++        }
++    }
++    int covered = 0;
++    for (const auto& h : layers) covered += h.rank > 0;
++    {
++        strata::core::SessionIdentityBuilder b(0x4c4f5241ull);   // "LORA"
++        for (int64_t l = 0; l < L; ++l) {
++            const auto& h = layers[(size_t) l];
++            b.i64("rank", h.rank);
++            if (h.rank == 0) continue;
++            b.bytes("a", h.a.data(), h.a.size() * sizeof(float));
++            b.bytes("b", h.b.data(), h.b.size() * sizeof(float));
++        }
++        digest = b.digest();
++        if (digest == 0) digest = 1;   // 0 means "none loaded"
++    }
++    const uint64_t bytes = strata::kernels::lora_device_bytes(layers);
++    if (!strata::kernels::lora_upload(layers, err)) return false;
++    summary = std::to_string(covered);
++    std::fprintf(stderr, "strata generate: LoRA: %zu file%s, %d layers adapted, %.1f MiB per device\n",
++                 o.lora_files.size(), o.lora_files.size() == 1 ? "" : "s", covered, (double) bytes / (1024.0 * 1024.0));
++    return true;
++}
++
+ // The effective host->device bandwidth of the PCIe link: copies from pinned host memory, as the expert arena's
+ // reads are.  The native default share (0.55) was measured on x16 links (~26-28 GB/s); a x8 card in a x8 slot
+ // carries about half of that.  Returns < 0 when the probe cannot run (then the caller keeps the default).
+@@ -4403,6 +4521,22 @@ int main(int argc, char** argv) {
+                 o.cvec_files.push_back({item.substr(0, colon), sc});
+             }
+         }
++        else if (a == "--lora") o.lora_files.push_back({next("--lora"), 1.0f});
++        else if (a == "--lora-scaled") {
++            // FILE:SCALE, comma-separated; the LAST colon splits (as --control-vector-scaled)
++            std::stringstream list(next("--lora-scaled"));
++            std::string item;
++            while (std::getline(list, item, ',')) {
++                const size_t colon = item.rfind(':');
++                char* end = nullptr;
++                const float sc = colon == std::string::npos ? 0.0f : std::strtof(item.c_str() + colon + 1, &end);
++                if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
++                    std::fprintf(stderr, "--lora-scaled: expected FILE:SCALE, got '%s'\n", item.c_str());
++                    return 2;
++                }
++                o.lora_files.push_back({item.substr(0, colon), sc});
++            }
++        }
+         else if (a == "--control-vector-layer-range") {
+             o.cvec_first = std::atoi(next("--control-vector-layer-range"));
+             o.cvec_last = std::atoi(next("--control-vector-layer-range"));
+@@ -6640,6 +6774,15 @@ int main(int argc, char** argv) {
+             return 2;
+         }
+     }
++    std::string lora_summary = "0";
++    uint64_t lora_digest = 0;   // a session file is bound to the loaded adapter (0: none)
++    if (!o.lora_files.empty()) {
++        std::string le;
++        if (!load_lora_adapters(o, g, lora_summary, lora_digest, le)) {
++            std::fprintf(stderr, "strata generate: LoRA: %s\n", le.c_str());
++            return 2;
++        }
++    }
+     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
+         std::fprintf(stderr, "strata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
+                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
+@@ -7274,6 +7417,10 @@ int main(int argc, char** argv) {
+             return 1;
+         }
+ #endif
++        if (!strata::kernels::lora_replicate(err)) {   // --lora: the same for the adapter
++            std::fprintf(stderr, "strata generate: layer split, CUDA%d: %s\n", st.dev, err.c_str());
++            return 1;
++        }
+         // --vision: this device's image-position table (the identity until a picture request), read by every rope
+         // kernel its stage runs - set before any of its graphs is captured
+         if (o.vision) {
+@@ -14760,6 +14907,7 @@ int main(int argc, char** argv) {
+             strata::kernels::loop_adapter().num_passes, strata::kernels::loop_adapter().cd_omega,
+             strata::kernels::loop_adapter().cd_thinking);   // looped execution mode the live session and checkpoints were read with
+ #endif
++        bool lora_cached = true;   // the same for the LoRA adapter
+         // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
+         // (the snapshots accept a null draft)
+         // #3493: no --conversation-cache-mib given: size the cache for agent use from the RAM that is free now that the model is
+@@ -14930,6 +15078,7 @@ int main(int argc, char** argv) {
+                           rope_cfg.orig_ctx, rope_cfg.ext_factor, rope_cfg.attn_factor, rope_cfg.beta_fast,
+                           rope_cfg.beta_slow};
+                 c.cvec = cvec_digest;
++                c.lora = lora_digest;
+                 c.switches = {
+                     {"no_ple", o.no_ple}, {"native_bf16", o.native_bf16}, {"native_bf16_extra", o.native_bf16_extra},
+                     {"native_ple_key", o.native_ple_key}, {"native_moe_combine", o.native_moe_combine},
+@@ -15119,6 +15268,7 @@ int main(int argc, char** argv) {
+ #ifdef STRATA_WITH_LOOP
+             uint64_t loop_key;
+ #endif
++            bool lora;
+             strata::core::SessionState& session;          ///< stage 0's
+             std::vector<strata::core::SessionState*> stage_sessions;   ///< the later stages', in stage order (stages[k]->dev)
+             const strata::core::QsaState* draft0;         ///< the draft layer's K/V saved with stage 0's image (or none)
+@@ -15204,9 +15354,9 @@ int main(int argc, char** argv) {
+             {
+                 std::vector<size_t> gone;
+ #ifdef STRATA_WITH_LOOP
+-                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key);
++                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key, src.lora);
+ #else
+-                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone);
++                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.lora);
+ #endif
+                 if (dropped)
+                     std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
+@@ -15215,9 +15365,9 @@ int main(int argc, char** argv) {
+                 // (never spilled, and a spilled one is deleted with its index file)
+                 if (spill.enabled()) {
+ #ifdef STRATA_WITH_LOOP
+-                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.loop_key);
++                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.loop_key, src.lora);
+ #else
+-                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec);
++                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.lora);
+ #endif
+                     gone.insert(gone.end(), on_ssd.begin(), on_ssd.end());
+                 }
+@@ -15241,17 +15391,17 @@ int main(int argc, char** argv) {
+                 ~MergeBack() { if (on && !strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear(); }
+             } merge_back{cs, checks, n_st > 0};
+ #ifdef STRATA_WITH_LOOP
+-            const strata::core::ConversationView view{src.ids, src.imgs, n_st > 0 ? cs.stage0 : checks, src.cvec, src.loop_key};
++            const strata::core::ConversationView view{src.ids, src.imgs, n_st > 0 ? cs.stage0 : checks, src.cvec, src.loop_key, src.lora};
+ #else
+-            const strata::core::ConversationView view{src.ids, src.imgs, n_st > 0 ? cs.stage0 : checks, src.cvec};
++            const strata::core::ConversationView view{src.ids, src.imgs, n_st > 0 ? cs.stage0 : checks, src.cvec, src.lora};
+ #endif
+             const int64_t retained_n = src.with_reuse ? conversations.retained_tokens() : 0;
+             // a batch slot's image carries no retained K/V (it describes the main session's conversation), and the
+             // main session's stays retained for its own park
+ #ifdef STRATA_WITH_LOOP
+-            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids, src.loop_key)   // never another conversation's K/V
++            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids, src.loop_key, src.lora)   // never another conversation's K/V
+ #else
+-            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids)   // never another conversation's K/V
++            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids, src.lora)   // never another conversation's K/V
+ #endif
+                                         : strata::core::ConversationKvReuse{};
+             if (retained_n > 0 && reuse.unchanged_tokens < retained_n)
+@@ -15267,9 +15417,9 @@ int main(int argc, char** argv) {
+                 auto& st = stages[k];
+                 const strata::core::OnDevice on(st->dev);
+ #ifdef STRATA_WITH_LOOP
+-                const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, src.loop_key};
++                const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, src.loop_key, src.lora};
+ #else
+-                const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
++                const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, src.lora};
+ #endif
+                 size_t b = 0;
+                 if (!strata::core::conversation_snapshot_bytes(view_k, *src.stage_sessions[k], g, draft_of(k), b, err)) {
+@@ -15422,9 +15572,9 @@ int main(int argc, char** argv) {
+                     const strata::core::OnDevice on(st->dev);
+                     if (cudaDeviceSynchronize() != cudaSuccess) { err = "stage sync failed"; return false; }
+ #ifdef STRATA_WITH_LOOP
+-                    const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, src.loop_key};
++                    const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, src.loop_key, src.lora};
+ #else
+-                    const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
++                    const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, src.lora};
+ #endif
+                     strata::core::SavedConversation part;
+                     if (!strata::core::conversation_snapshot_save(part, view_k, *src.stage_sessions[k], g, draft_of(k), err,
+@@ -15471,9 +15621,9 @@ int main(int argc, char** argv) {
+             if (!conversations.enabled() || !live_ok || live.empty()) return true;
+             const size_t n_st = stages.size();
+ #ifdef STRATA_WITH_LOOP
+-            ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, ss, {},
++            ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, lora_cached, ss, {},
+ #else
+-            ParkSource src{live, live_imgs, checks, cvec_cached, ss, {},
++            ParkSource src{live, live_imgs, checks, cvec_cached, lora_cached, ss, {},
+ #endif
+                            (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
+                            use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, true, ""};
+@@ -17184,7 +17334,7 @@ int main(int argc, char** argv) {
+             // (#5012: experts = every routed (layer, expert) pair, so the Monitor shows "slots / experts" as a share)
+             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
+                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
+-                        "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
++                        "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s lora=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
+                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
+                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
+                         "tail_role_token=%lld vram_elastic=%d "
+@@ -17199,7 +17349,7 @@ int main(int argc, char** argv) {
+                         (long long) slots_all, (long long) (g.n_layers * g.n_expert), (long long) mib_all,
+                         (long long) slots_primary, (long long) mib_primary,
+                         o.spec, o.mtp_max_t,
+-                        o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
++                        o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(), lora_summary.c_str(),
+                         (long long) ((o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total) >> 20),
+                         pool.workers(), o.pcie_frac,
+                         o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
+@@ -17792,6 +17942,7 @@ int main(int argc, char** argv) {
+             int64_t co_until_window = 0;    ///< bounded even when a follower is cancelled
+             Clock::time_point co_until_time{};
+             bool cvec = true;              ///< the control vector setting `ids` were read with
++            bool lora = true;              ///< the LoRA adapter setting `ids` were read with
+             bool img = false;              ///< the conversation has pictures (never reused from the slot)
+             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
+             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
+@@ -18161,10 +18312,18 @@ int main(int argc, char** argv) {
+             auto prefix_of = [&](const std::vector<int32_t>& whole) {
+                 return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
+             };
+-            const bool in_main = live_ok && cvec_cached == sl.cvec && prefix_of(live) &&
++            const bool in_main = live_ok && cvec_cached == sl.cvec && lora_cached == sl.lora && prefix_of(live) &&
+                                  imgs_below(live_imgs, (int64_t) sl.ids.size()).empty();
+-            if (in_main || conversations.holds(sl.ids, {}, sl.cvec)) return;
+-            if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec)) {
++#ifdef STRATA_WITH_LOOP
++            if (in_main || conversations.holds(sl.ids, {}, sl.cvec, 0, sl.lora)) return;
++#else
++            if (in_main || conversations.holds(sl.ids, {}, sl.cvec, sl.lora)) return;
++#endif
++#ifdef STRATA_WITH_LOOP
++            if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec, 0, sl.lora)) {
++#else
++            if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec, sl.lora)) {
++#endif
+                 // its park would drop (as superseded) the main session's copy of this conversation, and with it the checkpoints the slot
+                 // does not hold - an agent's system-prompt root that the next requests borrow (#4420, as 0.2.6 did: the slot is overwritten)
+                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (a parked copy of its "
+@@ -18200,9 +18359,9 @@ int main(int argc, char** argv) {
+             const size_t n_st = stages.size();
+             static const std::vector<ImgKey> no_imgs;
+ #ifdef STRATA_WITH_LOOP
+-            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, 0, *bslot_ss[0][(size_t) b], {},
++            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, 0, sl.lora, *bslot_ss[0][(size_t) b], {},
+ #else
+-            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, *bslot_ss[0][(size_t) b], {},
++            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, sl.lora, *bslot_ss[0][(size_t) b], {},
+ #endif
+                            (n_st > 0 && !mtp_first) || !batch_mtp || batch_df2 ? nullptr : &slot_mtp[(size_t) b]->kv_state(),
+                            batch_mtp && !batch_df2 && !mtp_first && n_st > 0 ? &slot_mtp[(size_t) b]->kv_state() : nullptr, false,
+@@ -20065,9 +20224,9 @@ int main(int argc, char** argv) {
+                         }
+                         kept = disk_checks.size();
+ #ifdef STRATA_WITH_LOOP
+-                        const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached, loop_key_cached};
++                        const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached, loop_key_cached, lora_cached};
+ #else
+-                        const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached};
++                        const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached, lora_cached};
+ #endif
+                         strata::core::SavedConversation meta;
+                         std::vector<strata::core::SessionKvSource> sources;
+@@ -20169,6 +20328,7 @@ int main(int argc, char** argv) {
+ #ifdef STRATA_WITH_LOOP
+                     loop_key_cached = image.loop_key;
+ #endif
++                    lora_cached = image.lora;
+                     live_ok = true;
+                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
+                         nan_flush = false;
+@@ -20224,6 +20384,7 @@ int main(int argc, char** argv) {
+             float req_loop_cd_omega = req_la.loaded() ? req_la.cd_omega : 0.0f;
+             bool req_loop_cd_thinking = req_la.loaded() ? req_la.cd_thinking : false;
+ #endif
++            int req_lora = 1;   // lora=0|1: the loaded LoRA adapter for this request (on when absent)
+             // logprobs=K (0..20): after each "T id" an "LP logprob id:logprob ..." line.
+             // -1 (absent) = no LP lines, so a server that never asks sees today's output.
+             int req_logprobs = -1;
+@@ -20282,6 +20443,7 @@ int main(int argc, char** argv) {
+                     else if (key == "loop_cd_omega") req_loop_cd_omega = fv;
+                     else if (key == "loop_cd_thinking") req_loop_cd_thinking = std::atoi(tok.c_str() + eq + 1) != 0;
+ #endif
++                    else if (key == "lora") req_lora = std::atoi(tok.c_str() + eq + 1);
+                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
+                     else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
+                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
+@@ -20569,6 +20731,14 @@ int main(int argc, char** argv) {
+             const uint64_t want_loop_key =
+                 strata::kernels::loop_cache_key(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking);
+ #endif
++            const bool want_lora = strata::kernels::lora().loaded ? req_lora != 0 : true;
++            // the adapter's flag is one per device: other slots still decoding would switch with it
++            if (strata::kernels::lora().loaded && want_lora != strata::kernels::lora_enabled() && batch_on()) {
++                std::printf("ERR lora=%d: not while batch slots decode with lora=%d\n", want_lora ? 1 : 0,
++                            strata::kernels::lora_enabled() ? 1 : 0);
++                std::fflush(stdout);
++                continue;
++            }
+             // the last request's final commit may still be running on the verifier's stream (set_commit_async):
+             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
+             // last request waited already; this covers a request that ended on an error path)
+@@ -20703,9 +20873,9 @@ int main(int argc, char** argv) {
+             int64_t resume = 0;
+             bool from_live = false;
+ #ifdef STRATA_WITH_LOOP
+-            if (o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached) {
++            if (o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached && want_lora == lora_cached) {
+ #else
+-            if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
++            if (o.prompt_cache > 0 && want_cvec == cvec_cached && want_lora == lora_cached) {
+ #endif
+                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
+                 for (const ConvCheckpoint& c : checks)
+@@ -20721,12 +20891,12 @@ int main(int argc, char** argv) {
+             int lent_slot = -1;
+             int64_t moved_in = -1;
+ #ifdef STRATA_WITH_LOOP
+-            if (slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached && live_ok)
++            if (slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached && want_lora == lora_cached && live_ok)
+ #else
+-            if (slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached && live_ok)
++            if (slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached && want_lora == lora_cached && live_ok)
+ #endif
+                 for (int b = 0; b < (int) bs.size(); ++b) {
+-                    if (bs[(size_t) b].cvec != cvec_cached || bs[(size_t) b].tainted) continue;   // (#879)
++                    if (bs[(size_t) b].cvec != cvec_cached || bs[(size_t) b].lora != lora_cached || bs[(size_t) b].tainted) continue;   // (#879)
+                     for (const ConvCheckpoint& c : bs[(size_t) b].checks) {
+                         const int64_t L = (int64_t) c.ids.size();
+                         if (L > resume && L <= (int64_t) live.size() && starts_with(c.ids, c.imgs) &&
+@@ -20757,7 +20927,7 @@ int main(int argc, char** argv) {
+                     // takes the main layers' cells, so the main drafter would keep another conversation's below it)
+                     const bool active_source = sl.active && !sl.tainted && slot_ckpt_move_env() &&
+                                                (!use_mtp || batch_mtp || admit_slot >= 0);
+-                    if (sl.cvec != want_cvec || !(idle_source || active_source)) continue;
++                    if (sl.cvec != want_cvec || sl.lora != want_lora || !(idle_source || active_source)) continue;
+                     if (idle_source && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, {})) {
+                         slot_source = b;
+                         slot_tokens = (int64_t) sl.ids.size();
+@@ -20805,9 +20975,9 @@ int main(int argc, char** argv) {
+                 }
+             }
+ #ifdef STRATA_WITH_LOOP
+-            const auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key);
++            const auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key, want_lora);
+ #else
+-            const auto parked = conversations.best(ids, req_imgs, want_cvec);
++            const auto parked = conversations.best(ids, req_imgs, want_cvec, want_lora);
+ #endif
+             // STRATA_SLOT_READ (opt-in: =1, with STRATA_PIPED_MTP; asked for by the server with slot_read=1, which then
+             // takes DONE and BADM without a token): the next turn of the conversation an idle slot holds is read IN
+@@ -20876,12 +21046,13 @@ int main(int argc, char** argv) {
+                     }
+                     std::vector<int32_t> held = std::move(sl.ids);
+                     held.resize((size_t) rd_from);
+-                    const bool held_cvec = sl.cvec;
++                    const bool held_cvec = sl.cvec, held_lora = sl.lora;
+                     sl = BSlot{};
+                     sl.pad_bias_free = req_bias.empty();
+                     sl.ids = std::move(held);
+                     sl.checks = std::move(kept);
+                     sl.cvec = held_cvec;
++                    sl.lora = held_lora;
+                     sl.active = true;
+                     sl.req_gen = next_batch_gen++;
+                     sl.x = (int32_t) ids[(size_t) rd_from];
+@@ -20963,9 +21134,9 @@ int main(int argc, char** argv) {
+                 int64_t held = 0;
+                 spill_writer->for_each_held([&](const strata::core::SavedConversation& s) {
+ #ifdef STRATA_WITH_LOOP
+-                    held = std::max(held, strata::core::conversation_image_prefix(s, ids, req_imgs, want_cvec, want_loop_key).first);
++                    held = std::max(held, strata::core::conversation_image_prefix(s, ids, req_imgs, want_cvec, want_loop_key, want_lora).first);
+ #else
+-                    held = std::max(held, strata::core::conversation_image_prefix(s, ids, req_imgs, want_cvec).first);
++                    held = std::max(held, strata::core::conversation_image_prefix(s, ids, req_imgs, want_cvec, want_lora).first);
+ #endif
+                 });
+                 if (held > floor_tokens) {
+@@ -20976,9 +21147,9 @@ int main(int argc, char** argv) {
+                     std::pair<int64_t, bool> m{0, false};
+                     for (size_t i = 0; i < done.size(); ++i) {
+ #ifdef STRATA_WITH_LOOP
+-                        const auto mi = strata::core::conversation_image_prefix(done[i].item, ids, req_imgs, want_cvec, want_loop_key);
++                        const auto mi = strata::core::conversation_image_prefix(done[i].item, ids, req_imgs, want_cvec, want_loop_key, want_lora);
+ #else
+-                        const auto mi = strata::core::conversation_image_prefix(done[i].item, ids, req_imgs, want_cvec);
++                        const auto mi = strata::core::conversation_image_prefix(done[i].item, ids, req_imgs, want_cvec, want_lora);
+ #endif
+                         if (mi.first > m.first) { m = mi; at = i; }
+                     }
+@@ -20997,9 +21168,9 @@ int main(int argc, char** argv) {
+             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
+             if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
+ #ifdef STRATA_WITH_LOOP
+-                const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
++                const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key, want_lora);
+ #else
+-                const auto sp = spill.best(ids, req_imgs, want_cvec);
++                const auto sp = spill.best(ids, req_imgs, want_cvec, want_lora);
+ #endif
+                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
+                 if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id) {
+@@ -21145,9 +21316,9 @@ int main(int argc, char** argv) {
+             bool reply_replaced = false;
+             if (!from_live && !incoming && !borrow && slot_source < 0 && lent_slot < 0 && live_ok && !pin_sibling &&
+ #ifdef STRATA_WITH_LOOP
+-                want_cvec == cvec_cached && want_loop_key == loop_key_cached && resume > 0) {
++                want_cvec == cvec_cached && want_loop_key == loop_key_cached && want_lora == lora_cached && resume > 0) {
+ #else
+-                want_cvec == cvec_cached && resume > 0) {
++                want_cvec == cvec_cached && want_lora == lora_cached && resume > 0) {
+ #endif
+                 std::vector<int64_t> live_pictures;
+                 for (const ImgKey& k : live_imgs) live_pictures.push_back((int64_t) k.start);
+@@ -21168,9 +21339,9 @@ int main(int argc, char** argv) {
+             // turn to drop it again.  0 (the default) parks every turn, as before.
+             const size_t park_held = o.conversation_cache_park_gain > 0
+ #ifdef STRATA_WITH_LOOP
+-                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, loop_key_cached)
++                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, loop_key_cached, lora_cached)
+ #else
+-                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached)
++                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, lora_cached)
+ #endif
+                                          : 0;
+             const bool park_worth = o.conversation_cache_park_gain <= 0 || park_held == 0 ||
+@@ -21210,9 +21381,10 @@ int main(int argc, char** argv) {
+             if (park_async_env()) {
+ #ifdef STRATA_WITH_LOOP
+                 const bool drops_all = incoming.has_value() || borrow || slot_source >= 0 || want_cvec != cvec_cached ||
+-                                       want_loop_key != loop_key_cached;
++                                       want_loop_key != loop_key_cached || want_lora != lora_cached;
+ #else
+-                const bool drops_all = incoming.has_value() || borrow || slot_source >= 0 || want_cvec != cvec_cached;
++                const bool drops_all = incoming.has_value() || borrow || slot_source >= 0 || want_cvec != cvec_cached ||
++                                       want_lora != lora_cached;
+ #endif
+                 park_drops = [&, drops_all](const ConvCheckpoint& c) {
+                     return drops_all || (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
+@@ -21227,9 +21399,9 @@ int main(int argc, char** argv) {
+                 taken.tokens == (int64_t) incoming->live.ids.size() &&
+                 !borrow && !keep_branch && !reply_replaced && park_worth && live_ok && !live.empty() &&
+ #ifdef STRATA_WITH_LOOP
+-                conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live, loop_key_cached) &&
++                conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live, loop_key_cached, lora_cached) &&
+ #else
+-                conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live) &&
++                conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live, lora_cached) &&
+ #endif
+                 stages.empty() && o.batch == 0 && !kvg.on) {
+                 swap_t0 = Clock::now();
+@@ -21239,9 +21411,9 @@ int main(int argc, char** argv) {
+                 } swap_stage;
+                 try {
+ #ifdef STRATA_WITH_LOOP
+-                    const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached, loop_key_cached};
++                    const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached, loop_key_cached, lora_cached};
+ #else
+-                    const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached};
++                    const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached, lora_cached};
+ #endif
+                     strata::core::ConversationSwapPlan plan;
+                     if (strata::core::conversation_snapshot_swap_prepare(plan, *incoming, view, ss, g,
+@@ -21464,6 +21636,7 @@ int main(int argc, char** argv) {
+ #ifdef STRATA_WITH_LOOP
+                 loop_key_cached = donor->loop_key;
+ #endif
++                lora_cached = donor->lora;
+                 resume = parked.tokens;
+                 from_live = false;
+                 conversations.count_borrow();
+@@ -21522,6 +21695,7 @@ int main(int argc, char** argv) {
+ #ifdef STRATA_WITH_LOOP
+                 loop_key_cached = incoming->loop_key;
+ #endif
++                lora_cached = incoming->lora;
+                 resume = taken.tokens;   // (parked.tokens unless the image came from the SSD tier)
+                 from_live = taken.live;
+                 if (!swapped_parked && std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+@@ -21529,9 +21703,9 @@ int main(int argc, char** argv) {
+                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
+ #ifdef STRATA_WITH_LOOP
+                     conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live,
+-                                         loop_key_cached);
++                                         loop_key_cached, lora_cached);
+ #else
+-                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live);
++                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live, lora_cached);
+ #endif
+                 }
+                 incoming.reset(); // Running-state/checkpoint copies are no longer needed.
+@@ -21542,9 +21716,9 @@ int main(int argc, char** argv) {
+                              conversations.size(), conversations.bytes());
+             }
+ #ifdef STRATA_WITH_LOOP
+-            if (want_cvec != cvec_cached || want_loop_key != loop_key_cached) {
++            if (want_cvec != cvec_cached || want_loop_key != loop_key_cached || want_lora != lora_cached) {
+ #else
+-            if (want_cvec != cvec_cached) {
++            if (want_cvec != cvec_cached || want_lora != lora_cached) {
+ #endif
+                 live_ok = false;
+                 checks.clear();
+@@ -21552,8 +21726,10 @@ int main(int argc, char** argv) {
+ #ifdef STRATA_WITH_LOOP
+                 loop_key_cached = want_loop_key;
+ #endif
++                lora_cached = want_lora;
+             }
+             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
++            if (strata::kernels::lora().loaded) strata::kernels::lora_set_enabled(want_lora);
+             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
+             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
+             auto off_path = [&](const ConvCheckpoint& c) {
+@@ -22398,6 +22574,7 @@ int main(int argc, char** argv) {
+                         sl.co_until_window = co_windows + 256;
+                         sl.co_until_time = Clock::now() + std::chrono::seconds(5);
+                         sl.cvec = want_cvec;
++                        sl.lora = want_lora;
+                         std::printf("BCOK %d %lld\n", c->slot, (long long) sl.ids.size());
+                     }
+                     std::fflush(stdout);
+@@ -22529,6 +22706,7 @@ int main(int argc, char** argv) {
+                         sl.partial_from0 = read_from == 0 || resumed_from0;
+                         if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
+                         sl.cvec = cvec_cached;
++                        sl.lora = lora_cached;
+                         for (const ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
+                             if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
+                                     [](int32_t x, int64_t y) { return (int64_t) x == y; }))
+@@ -25297,6 +25475,7 @@ int main(int argc, char** argv) {
+                         sl.rounds = 0;
+                     }
+                     sl.cvec = cvec_cached;
++                    sl.lora = lora_cached;
+                     sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
+                     const ConvCheckpoint* best = nullptr;
+                     size_t best_at = 0;   // its place in `checks` (STRATA_SLOT_CKPT_MOVE)
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 93f6033..a79846b 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -1769,7 +1769,11 @@ class StrataEngine:
+         """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
+         started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
+         on = sampling.get("experimental_speed_projection")
+-        return f" cvec={int(on)}" if isinstance(on, bool) else ""
++        key = f" cvec={int(on)}" if isinstance(on, bool) else ""
++        # "lora": false - the LoRA adapter off for this request, when the engine was started with one (--lora;
++        # an engine without one ignores the key).  Absent = on.
++        lora = sampling.get("lora")
++        return key + (f" lora={int(lora)}" if isinstance(lora, bool) else "")
+ 
+     def _send(self, text: str):
+         btrace("send>", text[:60])
+@@ -7144,6 +7148,7 @@ class Service:
+                             pcie_share = round(last["offloaded"] / routed, 3) \
+                                 if last.get("offloaded") is not None and routed else None
+                             seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
++                            lora_n = (getattr(self.engine, "info", {}) or {}).get("lora", 0)
+                             if (inkling_images or (hy4_images and (getattr(self, "ling32", False) or getattr(self, "q4s", False)))) and not admission_rejected and finish != "cancel":
+                                 # Inkling's and Ling-3.2-Air's pictures are ONE placeholder id each in `ids`; the engine expands them to the picture's tokens and its DONE line
+                                 # counts those (the prompt it really read): that is the prompt_tokens a client is told
+@@ -7152,6 +7157,8 @@ class Service:
+                                 "id": request_id,
+                                 "projection": (sampling or {}).get("experimental_speed_projection") is not False
+                                 if loaded else None,
++                                "lora": (sampling or {}).get("lora") is not False
++                                if str(lora_n) not in ("0", "", "None") else None,
+                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
+                                 "gen": getattr(self.engine, "gen", None),       # #4636: the engine process this record is from
+                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
+diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
+index 7de42ec..3de964e 100644
+--- a/terminal/serve/server_parts/http_api.py
++++ b/terminal/serve/server_parts/http_api.py
+@@ -330,7 +330,7 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
+ 
+ 
+ SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
+-               "experimental_speed_projection")
++               "experimental_speed_projection", "lora")
+ 
+ 
+ def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
+@@ -406,9 +406,9 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
+             if not number or value != int(value) or value < 0:
+                 raise ValueError("reasoning_budget_tokens: a whole number of tokens (0: no budget)")
+             value = int(value)
+-        elif key == "experimental_speed_projection":
++        elif key in ("experimental_speed_projection", "lora"):
+             if not isinstance(value, bool):
+-                raise ValueError("experimental_speed_projection: true or false")
++                raise ValueError(f"{key}: true or false")
+         else:
+             raise ValueError(f"unknown setting {key!r}")
+         out[key] = float(value) if key in ("temperature", "top_p") else value
+@@ -584,6 +584,11 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
+                 raise SystemExit(f"[strata] config sampling.experimental_speed_projection={value!r}: expected true or "
+                                  "false (the default for requests that leave it out, when the engine has the vector)")
+             out[key] = value
++        elif key == "lora":
++            if not isinstance(value, bool):
++                raise SystemExit(f"[strata] config sampling.lora={value!r}: expected true or false (the default for "
++                                 "requests that leave it out, when the engine has an adapter)")
++            out[key] = value
+         elif key == "loop_passes":
+             if not number or not math.isfinite(float(value)) or value != int(value) or int(value) < 1:
+                 raise SystemExit(f"[strata] config sampling.loop_passes={value!r}: expected an integer >= 1")
+diff --git a/terminal/serve/test_server.py b/terminal/serve/test_server.py
+index b3c8afd..4f67fc0 100644
+--- a/terminal/serve/test_server.py
++++ b/terminal/serve/test_server.py
+@@ -1833,6 +1833,12 @@ class SharedPrefix(unittest.TestCase):
+                        {"strata_prefix": {"tokens": True}}, {"strata_prefix": "x"}):
+             self.assertFalse([k for k in self.keys(**absent) if k.startswith("pin=")], absent)
+ 
++    def test_lora_key(self):
++        self.assertIn("lora=0", self.keys(lora=False))
++        self.assertIn("lora=1", self.keys(lora=True))
++        for absent in ({}, {"lora": None}, {"lora": 0}, {"lora": "off"}):   # only a bool sets it
++            self.assertFalse([k for k in self.keys(**absent) if k.startswith("lora=")], absent)
++
+     def test_messages_resolve_to_the_boundary_token(self):
+         req = {"strata_prefix": {"messages": 2}}
+         ids, _, _ = self.svc.prepare(self.MSGS, None, {}, 16, req=req)
+-- 
+2.56.1
+
