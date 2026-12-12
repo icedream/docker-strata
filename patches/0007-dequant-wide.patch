@@ -1,17 +1,16 @@
-From 8ee42bf2074f8b92434e76ab8d7908d05cae2ddc Mon Sep 17 00:00:00 2001
+From 519ab3dd7a839e61e4575d5f2d7a776c7d803a96 Mon Sep 17 00:00:00 2001
 From: moro-mugi <251389679+moro-mugi@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 15:50:59 +0000
-Subject: [PATCH] kernels/hip: enable dequant_wide, vectorize packed
+Subject: [PATCH 7/9] kernels/hip: enable dequant_wide, vectorize packed
  Q8_0->FP16, and support padded ld
 
 Upstream-PR: https://github.com/Niko1221/Strata/pull/8430
-
 ---
  engine/src/kernels/cuda/dequant_bf16.cu | 59 ++++++++++++++++++-------
  1 file changed, 44 insertions(+), 15 deletions(-)
 
 diff --git a/engine/src/kernels/cuda/dequant_bf16.cu b/engine/src/kernels/cuda/dequant_bf16.cu
-index 73ad412..bebb29c 100644
+index 142ba42fe..159205d49 100644
 --- a/engine/src/kernels/cuda/dequant_bf16.cu
 +++ b/engine/src/kernels/cuda/dequant_bf16.cu
 @@ -15,6 +15,7 @@
