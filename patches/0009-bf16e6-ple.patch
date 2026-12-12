@@ -1,0 +1,844 @@
+From b0cb95b948521cd7ffa3fc29b3d15ec9a23ea544 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Fri, 11 Dec 2026 07:33:54 +0100
+Subject: [PATCH] feat(ple): read a lossless BF16 table with a 6-bit exponent
+ plane
+
+BF16-E6 keeps sign and mantissa as one byte a value and the exponent as a 6-bit offset from that row's own minimum: 281 bytes where a BF16 row is 320, 225 where it is 256. tools/ple_bf16_pack.py checks the window over every value it writes, since a code that wrapped decodes to a plausible embedding; the engine trusts the row base the way it trusts a Q8_0 block scale.
+
+`strata.ple.format` now selects any marker format from `ple_formats()` instead of the hard-coded nvfp4x16 case, and a marker format's tensor states its rows in bytes with `strata.ple.values_per_row` saying how many values they hold.
+---
+ engine/CMakeLists.txt                    |   3 +
+ engine/include/strata/kernels/ngram.hpp  |  31 ++-
+ engine/src/kernels/ngram.cpp             |  89 ++++++--
+ engine/src/kernels/ple_bf16e6_parity.cpp | 154 ++++++++++++++
+ engine/src/ngram/ple_reader_test.cpp     | 101 ++++++++-
+ terminal/tools/ple_bf16_pack.py          | 251 +++++++++++++++++++++++
+ 6 files changed, 596 insertions(+), 33 deletions(-)
+ create mode 100644 engine/src/kernels/ple_bf16e6_parity.cpp
+ create mode 100644 terminal/tools/ple_bf16_pack.py
+
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index 3362ab702..f7fdd0e3c 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -978,6 +978,9 @@ if(STRATA_NATIVE_EXPERTS)
+     # #291: the FP8 PLE table (tools/ple_fp8_pack.py) through PleTable vs the checkpoint's own values
+     add_executable(ple_fp8_parity src/kernels/ple_fp8_parity.cpp)
+     target_link_libraries(ple_fp8_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
++    # the bf16e6 table (tools/ple_bf16_pack.py) through PleTable, both readers, against the BF16 table it was packed from
++    add_executable(ple_bf16e6_parity src/kernels/ple_bf16e6_parity.cpp)
++    target_link_libraries(ple_bf16e6_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+   endif()
+ elseif(STRATA_BUILD_TESTS)
+   # without the native experts (the cpu-check preset) there is no ggml, but the quant layer needs none: its own tests (quant_selftest,
+diff --git a/engine/include/strata/kernels/ngram.hpp b/engine/include/strata/kernels/ngram.hpp
+index c72a2c5ec..dd6fdf9b0 100644
+--- a/engine/include/strata/kernels/ngram.hpp
++++ b/engine/include/strata/kernels/ngram.hpp
+@@ -55,18 +55,26 @@ inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;     // 120:
+ inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;     // 170: a Q8_0 row (UD-Q6_K_XL, Swift-1.5 Q4_K_L)
+ inline constexpr int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;             // 320: a BF16 row, two bytes a value
+ inline constexpr int PLE_ROW_BYTES_NVFP4 = PLE_HEAD_DIM / 2 + PLE_HEAD_DIM / 16;   // 90: 80 B of E2M1 codes + 10 E4M3 block scales
++// Lossless BF16 with the exponent plane narrowed (see `bf16e6_dequant_row`): one base byte, 6-bit exponent
++// codes and one sign+mantissa byte a value. 281 B where a BF16 row is 320, 225 B where it is 256. 6 bits and not
++// 5: measured over 4M rows of the checkpoint's table one row in four million spans 33 exponents.
++inline constexpr int PLE_ROW_BYTES_BF16_E6 = PLE_HEAD_DIM + PLE_HEAD_DIM * 3 / 4 + 1;
+ inline constexpr int PLE_ROW_BYTES_MAX = PLE_ROW_BYTES_BF16;             // the widest row any format in `ple_formats()` has
+ 
+ /// THE FORMATS OF THE TABLE, ONE ROW EACH. A table type is one entry here (its GGUF type name, the bytes of one
+ /// 160-value row, how to turn a row into floats) and nothing else: `PleTable::open`, `format()`, the reader's row size,
+ /// the error string and the buffers' size all read this list, so a new format cannot be in one switch and missing from
+ /// another. A row is always `PLE_HEAD_DIM` = 160 values = 5 blocks of 32 for the block formats.
+-enum class PleFormat : uint8_t { IQ4_NL, Q5_0, F8_E4M3, Q5_1, Q8_0, Q4_0, BF16, NVFP4 };
++enum class PleFormat : uint8_t { IQ4_NL, Q5_0, F8_E4M3, Q5_1, Q8_0, Q4_0, BF16, NVFP4, BF16_E6 };
+ 
+ struct PleFormatInfo {
+     PleFormat id;
+     const char* name;          ///< what `PleTable::format()` returns
+     const char* gguf_type;     ///< `TensorInfo::type_name()` of the table tensor ("I8" for F8_E4M3: GGUF has no FP8 type)
++    /// `strata.ple.format` selects this format when the GGUF type alone cannot: a format with a marker stores raw
++    /// bytes, so the tensor's `ne0` is its `row_bytes` and `values_per_row` says how many values a row holds.
++    /// nullptr when the GGUF type is enough, which is every format the quantizers publish.
++    const char* marker;
+     uint32_t row_bytes;        ///< bytes of one 160-value row in the file
+     bool needs_scale;          ///< the table has one scale in the GGUF metadata (`strata.ple.scale`): F8_E4M3 and NVFP4
+     void (*dequant)(const uint8_t* row, float scale, float* out160);
+@@ -79,6 +87,9 @@ const PleFormatInfo& ple_format_info(PleFormat f);
+ /// The format whose table tensor has this GGUF type name, or nullptr. F8_E4M3's name is "I8"; the caller checks the
+ /// `strata.ple.format` marker and the scale.
+ const PleFormatInfo* ple_format_for_type(const char* gguf_type_name);
++/// The format a `strata.ple.format` string names ("nvfp4x16", "f8_e4m3", "bf16e6"), or nullptr. A marker wins over
++/// the type lookup, because "I8" alone does not say what the bytes are.
++const PleFormatInfo* ple_format_for_marker(const char* marker);
+ /// "IQ4_NL, Q5_0 or FP8 (I8)": the formats for an error message, built from the list.
+ std::string ple_format_list();
+ /// A `--ple-gguf` file that holds the PLE table and no model projections (generate.cpp keeps it out of the native
+@@ -155,6 +166,22 @@ void fp8_e4m3_dequant_row(const uint8_t* row, float scale, float* out160);
+ /// There is no scale, because BF16 values are the values.
+ void bf16_dequant_row(const uint8_t* row, float* out160);
+ 
++/// One BF16-E6 row -> 160 floats: the same values as `bf16_dequant_row`, in 281 bytes instead of 320.
++/// A trained n-gram table does not use the exponent field: over 4M rows of the checkpoint's own table the whole
++/// table spans 35 exponent codes and the worst row spans 33, while the mantissa is full 7-bit noise. That makes
++/// this the last lossless row size: the values carry 10.53 bits of entropy a piece, so anything below it gives
++/// mantissa bits away.
++///
++/// THE ROW: byte 0 is that row's exponent base (its own minimum exponent), then `PLE_HEAD_DIM * 3 / 4` bytes of
++/// 6-bit codes (value j at bit 6j of that plane, LSB first, four values to three bytes), then `PLE_HEAD_DIM` bytes
++/// of sign in bit 7 and mantissa bits 6..0. The value byte is NOT a bf16 byte: in bf16 bit 7 of the low byte is
++/// the exponent's LSB. `value = bf16(row[0] + code, mant, sign)`.
++///
++/// The window is checked by the packer (`terminal/tools/ple_bf16_pack.py`) over every value it writes, never here:
++/// a code that wrapped would decode to a plausible value, so the engine trusts the row's base the way it trusts a
++/// Q8_0 block scale. A row whose exponents span more than 63 cannot be written at all.
++void bf16e6_dequant_row(const uint8_t* row, float* out160);
++
+ /// How the table's rows are read (plan v0.3 P2). `Direct` is the default: unbuffered 4 KiB reads from the SSD,
+ /// so the table never occupies RAM or the OS file cache. `Mmap` is the earlier memory-mapped path, kept as the
+ /// A/B arm; it returns the same bytes.
+@@ -168,7 +195,7 @@ struct PleIoOptions {
+     PleIo mode = PleIo::Direct;
+     uint32_t max_inflight = 256;     ///< outstanding SSD reads (decode needs 16; a prompt chunk saturates the SSD at 256)
+     uint64_t cache_rows = 1u << 20;  ///< bounded row cache, in ROWS: 1,048,576 x 90 B ~ 95 MB (IQ4_NL), ~160 MB (FP8),
+-                                     ///< ~335 MB (BF16); 0 disables
++                                     ///< ~335 MB (BF16), ~294 MB (BF16-E6); 0 disables
+     bool io_thread = true;           ///< reads submitted by a worker thread, not the caller
+     /// Mmap mode only (`--ple-io ram`): lock the whole mapped table in RAM at open, so no SSD read ever sits on
+     /// the prompt or token path. Needs RAM for the full table (28.8 GB IQ4_NL, 51.2 GB FP8). mlock on POSIX,
+diff --git a/engine/src/kernels/ngram.cpp b/engine/src/kernels/ngram.cpp
+index 7e62cf099..5d6d055dd 100644
+--- a/engine/src/kernels/ngram.cpp
++++ b/engine/src/kernels/ngram.cpp
+@@ -204,6 +204,25 @@ void bf16_dequant_row(const uint8_t* row, float* out160) {
+     }
+ }
+ 
++void bf16e6_dequant_row(const uint8_t* row, float* out160) {
++    const uint32_t base = row[0];
++    const uint8_t* codes = row + 1;
++    const uint8_t* vals = row + 1 + PLE_HEAD_DIM * 3 / 4;
++    for (int j = 0; j < PLE_HEAD_DIM; ++j) {
++        // A 6-bit field starts at bit 6j of the plane and never runs past two bytes; the two-byte read stays inside
++        // the row even for the plane's last value, because the sign+mantissa plane follows it.
++        const uint64_t bit = (uint64_t) j * 6;
++        const uint8_t* p = codes + bit / 8;
++        const uint32_t code = ((uint32_t) p[0] | ((uint32_t) p[1] << 8)) >> (bit % 8) & 63u;
++        const uint8_t vb = vals[j];
++        const uint32_t bits = ((base + code) << 7) | (vb & 0x7Fu) | ((uint32_t) (vb & 0x80u) << 8);
++        const uint32_t wide = bits << 16;
++        float v;
++        std::memcpy(&v, &wide, sizeof v);
++        out160[j] = v;
++    }
++}
++
+ // NVIDIA's FP4-Local table: a row of 160 values is 80 bytes of E2M1 codes (element 2i in the low nibble, 2i+1 in the
+ // high one) followed by 10 E4M3 block scales (one per 16 values, sign bit always 0); one F32 scales the whole table.
+ // value = e2m1(code) * e4m3(block scale) * table scale, exactly what vLLM's nvfp4 PLE lookup computes.
+@@ -228,23 +247,27 @@ void dequant_blocks(const uint8_t* row, float /*scale*/, float* out160) {
+ void dequant_iq4_nl(const uint8_t* row, float, float* out160) { iq4nl_dequant_row(row, out160); }
+ void dequant_fp8(const uint8_t* row, float scale, float* out160) { fp8_e4m3_dequant_row(row, scale, out160); }
+ void dequant_bf16(const uint8_t* row, float, float* out160) { bf16_dequant_row(row, out160); }
++void dequant_bf16e6(const uint8_t* row, float, float* out160) { bf16e6_dequant_row(row, out160); }
+ void dequant_nvfp4(const uint8_t* row, float scale, float* out160) { nvfp4_row_dequant(row, scale, out160); }
+ 
+ const PleFormatInfo kPleFormats[] = {
+-    {PleFormat::IQ4_NL, "IQ4_NL", "IQ4_NL", PLE_ROW_BYTES, false, dequant_iq4_nl},
+-    {PleFormat::Q5_0, "Q5_0", "Q5_0", (PLE_HEAD_DIM / 32) * 22, false, dequant_blocks<strata::dequantize_q5_0, 22>},
+-    {PleFormat::F8_E4M3, "F8_E4M3", "I8", PLE_ROW_BYTES_FP8, true, dequant_fp8},
++    {PleFormat::IQ4_NL, "IQ4_NL", "IQ4_NL", nullptr, PLE_ROW_BYTES, false, dequant_iq4_nl},
++    {PleFormat::Q5_0, "Q5_0", "Q5_0", nullptr, (PLE_HEAD_DIM / 32) * 22, false, dequant_blocks<strata::dequantize_q5_0, 22>},
++    {PleFormat::F8_E4M3, "F8_E4M3", "I8", "f8_e4m3", PLE_ROW_BYTES_FP8, true, dequant_fp8},
+     // Ordinary GGUFs ship the table in other types: Unsloth's UD-Q6_K_XL and Swift-1.5 Q4_K_L as Q8_0, a Q5_K_M finetune as Q5_1
+-    {PleFormat::Q5_1, "Q5_1", "Q5_1", PLE_ROW_BYTES_Q5_1, false, dequant_blocks<strata::dequantize_q5_1, 24>},
+-    {PleFormat::Q8_0, "Q8_0", "Q8_0", PLE_ROW_BYTES_Q8_0, false, dequant_blocks<strata::dequantize_q8_0, 34>},
++    {PleFormat::Q5_1, "Q5_1", "Q5_1", nullptr, PLE_ROW_BYTES_Q5_1, false, dequant_blocks<strata::dequantize_q5_1, 24>},
++    {PleFormat::Q8_0, "Q8_0", "Q8_0", nullptr, PLE_ROW_BYTES_Q8_0, false, dequant_blocks<strata::dequantize_q8_0, 34>},
+     // Q4_0 (plain llama-quantize Q4_0 files, #599): 90-byte rows like IQ4_NL (18-byte blocks), a linear 4-bit grid
+-    {PleFormat::Q4_0, "Q4_0", "Q4_0", PLE_ROW_BYTES, false, dequant_blocks<strata::dequantize_q4_0, 18>},
++    {PleFormat::Q4_0, "Q4_0", "Q4_0", nullptr, PLE_ROW_BYTES, false, dequant_blocks<strata::dequantize_q4_0, 18>},
+     // BF16 (#586): the checkpoint's own table at full precision, 320-byte rows; self-describing, so no scale and no
+     // metadata to trust (tools/ple_fp8_pack.py writes the FP8 form of the same table)
+-    {PleFormat::BF16, "BF16", "BF16", PLE_ROW_BYTES_BF16, false, dequant_bf16},
++    {PleFormat::BF16, "BF16", "BF16", nullptr, PLE_ROW_BYTES_BF16, false, dequant_bf16},
+     // NVFP4 x16 (NVIDIA's Qwen3.8-Flash-Next-FP4-Local, tools/nvfp4_local_pack.py ple): 90-byte rows, I8 bytes marked
+     // strata.ple.format = nvfp4x16 with strata.ple.scale. The tensor is [90, rows]: ne0 is the row's byte count.
+-    {PleFormat::NVFP4, "NVFP4", "I8", PLE_ROW_BYTES_NVFP4, true, dequant_nvfp4},
++    {PleFormat::NVFP4, "NVFP4", "I8", "nvfp4x16", PLE_ROW_BYTES_NVFP4, true, dequant_nvfp4},
++    // BF16-E6: the checkpoint's BF16 values with the exponent plane narrowed to 6 bits (tools/ple_bf16_pack.py).
++    // 281-byte rows against BF16's 320, the same values; I8 bytes marked strata.ple.format = bf16e6.
++    {PleFormat::BF16_E6, "BF16-E6", "I8", "bf16e6", PLE_ROW_BYTES_BF16_E6, false, dequant_bf16e6},
+ };
+ constexpr int kPleFormatCount = (int) (sizeof kPleFormats / sizeof kPleFormats[0]);
+ }  // namespace
+@@ -257,6 +280,12 @@ const PleFormatInfo* ple_format_for_type(const char* gguf_type_name) {
+         if (std::strcmp(f.gguf_type, gguf_type_name) == 0) return &f;
+     return nullptr;
+ }
++const PleFormatInfo* ple_format_for_marker(const char* marker) {
++    if (marker == nullptr) return nullptr;
++    for (const PleFormatInfo& f : kPleFormats)
++        if (f.marker != nullptr && std::strcmp(f.marker, marker) == 0) return &f;
++    return nullptr;
++}
+ bool ple_gguf_table_only(const strata::GgufFile& f) {
+     const MetaValue* v = f.get("general.architecture");
+     if (v != nullptr && v->s == "strata-ple") return true;
+@@ -271,12 +300,15 @@ std::string ple_format_list() {
+     for (int i = 0; i < kPleFormatCount; ++i) {
+         const PleFormatInfo& f = kPleFormats[i];
+         if (i > 0) out += i + 1 == kPleFormatCount ? " or " : ", ";
+-        out += std::strcmp(f.gguf_type, "I8") == 0 ? (f.id == PleFormat::NVFP4 ? "NVFP4 (I8)" : "FP8 (I8)") : f.name;
++        // a marker format's bytes say nothing on their own, so the list names the marker's format, not "I8"
++        if (f.marker != nullptr) out += std::strcmp(f.name, "F8_E4M3") == 0 ? "FP8 (I8)" : std::string(f.name) + " (I8)";
++        else out += f.name;
+     }
+     return out;
+ }
+ 
+ static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES && PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES_FP8, "row buffers too small");
++static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES_BF16_E6, "row buffers too small for BF16-E6");
+ 
+ struct PleTable::Impl {
+     GgufFile* file = nullptr;
+@@ -376,36 +408,49 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
+         close();
+         return false;
+     }
+-    // [160, 320001536]: ne0 = 160 is the FAST axis, so the ROW index is shape[1] and a row is contiguous. The NVFP4 table
+-    // is I8 bytes with ne0 = 90 (the row's byte count), marked strata.ple.format = nvfp4x16.
++    // [160, 320001536]: ne0 = 160 is the FAST axis, so the ROW index is shape[1] and a row is contiguous. A format
++    // whose GGUF type is only "I8" (F8_E4M3, NVFP4, BF16-E6) states its rows in bytes: ne0 = that format's
++    // row_bytes, and `strata.ple.format` says which format the bytes are.
+     const MetaValue* fmt_key = impl_->file->get("strata.ple.format");
+-    const bool nvfp4x16 = std::strcmp(t->type_name(), "I8") == 0 && fmt_key != nullptr && fmt_key->s == "nvfp4x16";
+-    const uint64_t want_ne0 = nvfp4x16 ? (uint64_t) PLE_ROW_BYTES_NVFP4 : (uint64_t) PLE_HEAD_DIM;
++    const PleFormatInfo* fmt = fmt_key != nullptr ? ple_format_for_marker(fmt_key->s.c_str()) : nullptr;
++    if (fmt == nullptr) fmt = ple_format_for_type(t->type_name());
++    const uint64_t want_ne0 = fmt != nullptr && fmt->marker != nullptr ? (uint64_t) fmt->row_bytes : (uint64_t) PLE_HEAD_DIM;
+     if (t->shape.size() != 2 || t->shape[0] != want_ne0) {
+         err = "per_layer_token_embd.weight has an unexpected shape";
+         close();
+         return false;
+     }
+-    // The table's type is looked up in the format list (ple_formats()): IQ4_NL (ISTA-DASLab's shard 2, the original's
+-    // own GGUF), Q5_0 (#296: OrcaRouter's GGUF), or the FP8 table as shipped: I8 bytes marked strata.ple.format =
+-    // f8_e4m3 with strata.ple.scale (tools/ple_fp8_pack.py)
+-    const PleFormatInfo* fmt = nvfp4x16 ? &ple_format_info(PleFormat::NVFP4) : ple_format_for_type(t->type_name());
+-    if (fmt == nullptr) {
++    // The format came from `strata.ple.format` or, without a marker, from the GGUF type: IQ4_NL (ISTA-DASLab's shard 2,
++    // the original's own GGUF), Q5_0 (#296: OrcaRouter's GGUF), or an I8 table marked f8_e4m3 with a scale
++    // (tools/ple_fp8_pack.py), nvfp4x16 with a scale (tools/nvfp4_local_pack.py), bf16e5 (tools/ple_bf16_pack.py).
++    if (fmt == nullptr || (fmt->marker != nullptr && std::strcmp(t->type_name(), fmt->gguf_type) != 0)) {
+         err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not " + ple_format_list();
+         close();
+         return false;
+     }
+     if (fmt->needs_scale) {
+-        const MetaValue* f = impl_->file->get("strata.ple.format");
+         const MetaValue* s = impl_->file->get("strata.ple.scale");
+-        const char* want = nvfp4x16 ? "nvfp4x16" : "f8_e4m3";
+-        if (f == nullptr || f->s != want || s == nullptr || !(s->num() > 0.0)) {
+-            err = std::string("per_layer_token_embd.weight is I8 without strata.ple.format = ") + want + " and a positive strata.ple.scale";
++        if (fmt_key == nullptr || s == nullptr || !(s->num() > 0.0)) {
++            err = std::string("per_layer_token_embd.weight is I8 without strata.ple.format = ") + fmt->marker + " and a positive strata.ple.scale";
+             close();
+             return false;
+         }
+         impl_->scale = (float) s->num();
+     }
++    // A table packed for another geometry must fail here, not decode to values that are merely wrong.
++    if (const MetaValue* v = impl_->file->get("strata.ple.values_per_row"); v != nullptr && v->is_num() && v->num() != (double) PLE_HEAD_DIM) {
++        char buf[192];
++        std::snprintf(buf, sizeof buf, "strata.ple.values_per_row is %lld but this engine's PLE rows hold %d values",
++                      (long long) v->num(), PLE_HEAD_DIM);
++        err = buf;
++        close();
++        return false;
++    }
++    if (const MetaValue* v = impl_->file->get("strata.ple.exp_base"); v != nullptr && (!v->is_num() || !(v->num() >= 0.0 && v->num() <= 250.0))) {
++        err = "strata.ple.exp_base is not a bf16 exponent (0..250)";
++        close();
++        return false;
++    }
+     impl_->fmt = fmt;
+     impl_->rb = fmt->row_bytes;
+     // PleReader's row_bytes has been a runtime parameter since the FP8 table (160 B rows) needed it; Q5_0's
+diff --git a/engine/src/kernels/ple_bf16e6_parity.cpp b/engine/src/kernels/ple_bf16e6_parity.cpp
+new file mode 100644
+index 000000000..b09bab8f1
+--- /dev/null
++++ b/engine/src/kernels/ple_bf16e6_parity.cpp
+@@ -0,0 +1,154 @@
++// src/kernels/ple_bf16e6_parity.cpp - a bf16e6 table decodes to the BF16 table's values, row for row.
++//
++//     ple_bf16e6_parity --packed <ple-bf16e6.gguf> --bf16 <ple-bf16.gguf> [--rows N] [--every k]
++//                       [--packed-offset R] [--source-offset R]
++//
++// The packer (terminal/tools/ple_bf16_pack.py) proves its own round trip; this proves the other half, that the
++// engine's decoder and the packer agree about the row. It compares raw bits, not floats, so a decoder that
++// reached the same number by another route still fails when a value's bits differ anywhere the table can put a
++// value (bf16 has one zero pattern and no others to excuse).
++//
++// Both files hold the same rows in the same order: `--bf16` is the source the packer read, `--packed` its output.
++// A whole table does not fit in RAM, so a check runs over a window: `--packed-offset` and `--source-offset` say
++// where each file's window starts, and a packed window file (one written with the packer's `--start-row`) keeps
++// `--packed-offset` at 0 while its source window starts further in.
++// Rows are checked through `PleTable` in each I/O mode, against the source file read straight, so the offset
++// arithmetic, the straddling rows and the row cache are all on the path.
++#include "strata/kernels/ngram.hpp"
++#include "strata/artifact/gguf_reader.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <string>
++#include <vector>
++
++namespace {
++
++int g_fail = 0;
++
++#define CHECK(cond, ...)                                                        \
++    do {                                                                        \
++        if (!(cond)) {                                                          \
++            std::fprintf(stderr, "ple_bf16e6_parity: ");                        \
++            std::fprintf(stderr, __VA_ARGS__);                                  \
++            std::fprintf(stderr, "\n");                                         \
++            ++g_fail;                                                           \
++        }                                                                       \
++    } while (0)
++
++struct Bf16Table {
++    std::string path;
++    uint64_t rows = 0;
++    uint32_t dim = 0;
++    uint64_t data_start = 0;
++    std::vector<uint8_t> bytes;      // the whole table, small enough for a trial run
++
++    bool load(const std::string& p, uint64_t from_row, uint64_t want_rows, std::string& err) {
++        path = p;
++        strata::GgufFile f(p);
++        const strata::TensorInfo* t = f.find("per_layer_token_embd.weight");
++        if (t == nullptr) { err = p + " has no per_layer_token_embd.weight"; return false; }
++        if (std::strcmp(t->type_name(), "BF16") != 0) { err = p + ": the table is " + t->type_name() + ", not BF16"; return false; }
++        if (t->shape.size() != 2) { err = p + ": the table is not 2-D"; return false; }
++        dim = (uint32_t) t->shape[0];
++        const uint64_t total = t->shape[1];
++        if (from_row >= total) { err = p + ": --source-offset " + std::to_string(from_row) + " is past its " + std::to_string(total) + " rows"; return false; }
++        // `rows` is the count held in `bytes`, not the last row of the file: a spot check reads a window, not the
++        // whole table, and a table this size does not fit in RAM.
++        rows = want_rows != 0 ? want_rows : total - from_row;
++        if (rows > total - from_row) rows = total - from_row;
++        data_start = f.data_start() + t->offset + from_row * dim * 2;
++        std::ifstream in(p, std::ios::binary);
++        if (!in) { err = "cannot open " + p; return false; }
++        in.seekg((std::streamoff) data_start);
++        bytes.resize((size_t) rows * dim * 2);
++        in.read((char*) bytes.data(), (std::streamsize) bytes.size());
++        if ((uint64_t) in.gcount() != bytes.size()) { err = p + ": short read of the table"; return false; }
++        return true;
++    }
++};
++
++}  // namespace
++
++int main(int argc, char** argv) {
++    std::string packed, source;
++    uint64_t rows = 0, every = 1, source_offset = 0, packed_offset = 0;
++    for (int i = 1; i < argc; ++i) {
++        const std::string a = argv[i];
++        const auto next = [&](const char* flag) -> std::string {
++            if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", flag); std::exit(2); }
++            return argv[++i];
++        };
++        if (a == "--packed") packed = next("--packed");
++        else if (a == "--bf16") source = next("--bf16");
++        else if (a == "--rows") rows = std::strtoull(next("--rows").c_str(), nullptr, 10);
++        else if (a == "--every") every = std::strtoull(next("--every").c_str(), nullptr, 10);
++        else if (a == "--packed-offset") packed_offset = std::strtoull(next("--packed-offset").c_str(), nullptr, 10);
++        else if (a == "--source-offset") source_offset = std::strtoull(next("--source-offset").c_str(), nullptr, 10);
++        else { std::fprintf(stderr, "usage: %s --packed <gguf> --bf16 <gguf> [--rows N] [--every k] [--packed-offset N] [--source-offset N]\n", argv[0]); return 2; }
++    }
++    if (packed.empty() || source.empty()) { std::fprintf(stderr, "--packed and --bf16 are both needed\n"); return 2; }
++    if (every == 0) every = 1;
++
++    std::string err;
++    strata::kernels::PleTable t;
++    if (!t.open(packed, err)) { std::fprintf(stderr, "the packed table will not open: %s\n", err.c_str()); return 1; }
++    if (std::strcmp(t.format(), "BF16-E6") != 0) {
++        std::fprintf(stderr, "the packed table reads as %s, not BF16-E6\n", t.format());
++        return 1;
++    }
++    if (packed_offset >= t.rows()) { std::fprintf(stderr, "--packed-offset %llu is past the packed file's %llu rows\n",
++                                                  (unsigned long long) packed_offset, (unsigned long long) t.rows()); return 2; }
++    const uint64_t span = rows != 0 ? rows : t.rows() - packed_offset;
++    const uint64_t packed_rows = packed_offset + span <= t.rows() ? span : t.rows() - packed_offset;
++    Bf16Table src;
++    if (!src.load(source, source_offset, packed_rows, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
++    if (src.rows < packed_rows) { std::fprintf(stderr, "the source holds %llu rows from offset %llu, the packed file %llu\n",
++                                                (unsigned long long) src.rows, (unsigned long long) source_offset,
++                                                (unsigned long long) packed_rows); return 1; }
++    if (src.dim != (uint32_t) strata::kernels::PLE_HEAD_DIM) {
++        std::fprintf(stderr, "the source table is %d values a row, this engine's rows are %d\n", src.dim,
++                     strata::kernels::PLE_HEAD_DIM);
++        return 1;
++    }
++
++    uint64_t checked = 0, straddle = 0;
++    for (strata::kernels::PleIo mode : {strata::kernels::PleIo::Direct, strata::kernels::PleIo::Mmap}) {
++        strata::kernels::PleTable m;
++        strata::kernels::PleIoOptions io;
++        io.mode = mode;
++        io.max_inflight = 64;
++        io.cache_rows = mode == strata::kernels::PleIo::Direct ? 4096 : 0;
++        if (!m.open(packed, err, io)) { CHECK(false, "%s: open: %s", mode == strata::kernels::PleIo::Direct ? "direct" : "mmap", err.c_str()); continue; }
++        float got[strata::kernels::PLE_HEAD_DIM];
++        for (uint64_t r = 0; r < packed_rows; r += every) {
++            const uint64_t row = packed_offset + r;
++            m.read_row((uint32_t) row, got);
++            const uint8_t* s = src.bytes.data() + (size_t) r * src.dim * 2;
++            for (int j = 0; j < strata::kernels::PLE_HEAD_DIM; ++j) {
++                const uint32_t want = ((uint32_t) s[2 * (size_t) j] | ((uint32_t) s[2 * (size_t) j + 1] << 8)) << 16;
++                uint32_t have;
++                std::memcpy(&have, &got[j], sizeof have);
++                if (have != want) {
++                    CHECK(false, "row %llu value %d: engine 0x%08x, source bf16 0x%08x", (unsigned long long) row, j, have, want);
++                    break;
++                }
++            }
++            ++checked;
++        }
++        if (mode == strata::kernels::PleIo::Direct) {
++            straddle = m.bytes_read();
++            std::printf("direct: %llu table bytes fetched for %llu rows\n", (unsigned long long) straddle,
++                        (unsigned long long) packed_rows);
++        }
++        m.close();
++    }
++    t.close();
++    if (g_fail == 0)
++        std::printf("ple_bf16e6_parity: %llu rows x %d values, both readers, bits identical to the BF16 source: OK"
++                    " (%llu bytes read in direct mode)\n", (unsigned long long) checked / 2, strata::kernels::PLE_HEAD_DIM,
++                    (unsigned long long) straddle);
++    return g_fail ? 1 : 0;
++}
+diff --git a/engine/src/ngram/ple_reader_test.cpp b/engine/src/ngram/ple_reader_test.cpp
+index 48731fe50..014e90d4a 100644
+--- a/engine/src/ngram/ple_reader_test.cpp
++++ b/engine/src/ngram/ple_reader_test.cpp
+@@ -122,20 +122,66 @@ void bf16_widening_is_exact() {
+     }
+ }
+ 
++/// THE NARROWED EXPONENT PLANE HOLDS THE SAME VALUES. BF16-E6 stores sign and mantissa as one byte a value and the
++/// exponent as a 6-bit offset from that row's minimum, so it is bit-identical to BF16 wherever the exponents fit
++/// the window. The window check is the packer's job (a code that wrapped would decode to a plausible number), which
++/// is why this test asserts the fit rather than tolerating a wrap.
++void bf16e6_is_the_same_values_smaller() {
++    CHECK(k::PLE_ROW_BYTES_BF16_E6 == k::PLE_HEAD_DIM * 7 / 4 + 1, "BF16-E6 row is %d bytes, not %d",
++          k::PLE_ROW_BYTES_BF16_E6, k::PLE_HEAD_DIM * 7 / 4 + 1);
++    CHECK(k::PLE_ROW_BYTES_BF16_E6 < k::PLE_ROW_BYTES_BF16, "BF16-E6 is not smaller than BF16");
++    std::mt19937 rng(20261211);
++    const uint32_t base = 88;                       // the checkpoint table's own window is 88..122, worst row span 33
++    for (int trial = 0; trial < 200; ++trial) {
++        std::vector<uint16_t> src(k::PLE_HEAD_DIM);
++        for (int j = 0; j < k::PLE_HEAD_DIM; ++j) {
++            const uint32_t e = base + rng() % 35, s = rng() & 1, m = rng() & 0x7F;
++            src[(size_t) j] = (uint16_t) ((s << 15) | (e << 7) | m);
++        }
++        std::vector<uint8_t> packed(k::PLE_ROW_BYTES_BF16_E6, 0);
++        packed[0] = (uint8_t) base;
++        for (int j = 0; j < k::PLE_HEAD_DIM; ++j) {
++            const uint32_t code = ((uint32_t) (src[(size_t) j] >> 7) & 0xFFu) - base;
++            CHECK(code < 64, "trial %d: exponent code %u does not fit 6 bits", trial, code);
++            const uint64_t bit = (uint64_t) j * 6;
++            packed[1 + bit / 8] |= (uint8_t) (code << (bit % 8));
++            if (bit % 8 > 2) packed[1 + bit / 8 + 1] |= (uint8_t) (code >> (8 - (bit % 8)));
++            packed[1 + k::PLE_HEAD_DIM * 3 / 4 + (size_t) j] = (uint8_t) (((src[(size_t) j] >> 15) << 7) | (src[(size_t) j] & 0x7Fu));
++        }
++        float out[k::PLE_HEAD_DIM];
++        k::bf16e6_dequant_row(packed.data(), out);
++        float ref[k::PLE_HEAD_DIM];
++        std::vector<uint8_t> as_bf16(k::PLE_ROW_BYTES_BF16, 0);
++        for (int j = 0; j < k::PLE_HEAD_DIM; ++j) {
++            as_bf16[2 * (size_t) j] = (uint8_t) (src[(size_t) j] & 0xFF);
++            as_bf16[2 * (size_t) j + 1] = (uint8_t) (src[(size_t) j] >> 8);
++        }
++        k::bf16_dequant_row(as_bf16.data(), ref);
++        for (int j = 0; j < k::PLE_HEAD_DIM; ++j) {
++            uint32_t want, got;
++            std::memcpy(&want, &ref[j], sizeof want);
++            std::memcpy(&got, &out[j], sizeof got);
++            CHECK(got == want, "trial %d value %d: BF16-E6 0x%08x, BF16 0x%08x", trial, j, got, want);
++        }
++    }
++}
++
+ /// EVERY FORMAT OF THE TABLE, END TO END (table-driven: one entry in `k::ple_formats()` is one run here). A minimal
+ /// PLE-only GGUF holds `rows` rows of that format's row size, each filled with bytes that encode the row, and both I/O
+ /// modes must return exactly what the format's own dequantizer makes of those bytes - so the row width, the offset
+ /// and the type lookup all have to be right for every format, not only for IQ4_NL.
+ uint32_t gguf_type_id(const char* name) {
+     static const struct { const char* name; uint32_t id; } ids[] = {
+-        {"IQ4_NL", 20}, {"Q4_0", 2}, {"Q4_1", 3}, {"Q5_0", 6}, {"Q5_1", 7}, {"Q8_0", 8}, {"BF16", 30}, {"F8_E4M3", 24}, {"NVFP4", 24}};
++        {"IQ4_NL", 20}, {"Q4_0", 2}, {"Q4_1", 3}, {"Q5_0", 6}, {"Q5_1", 7}, {"Q8_0", 8}, {"BF16", 30}, {"F8_E4M3", 24}, {"NVFP4", 24}, {"BF16-E6", 24}};
+     for (const auto& e : ids)
+         if (std::strcmp(e.name, name) == 0) return e.id;
+     return 0xFFFFFFFFu;
+ }
+ 
+-// `claimed_rows` is the row count the header states; `rows` rows are actually written (equal unless a test lies)
+-std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows, uint64_t claimed_rows = 0) {
++// `claimed_rows` is the row count the header states; `rows` rows are actually written (equal unless a test lies).
++// `marker`, `ne0`, `values_per_row` and `ggml_type` override what the format itself implies, for the refusal cases.
++std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows, uint64_t claimed_rows = 0,
++                               const char* marker = nullptr, uint64_t ne0 = 0, long values_per_row = -1, long ggml_type = -1) {
+     const std::string path = dir + "/ple_format_selftest.gguf";
+     std::ofstream out(path, std::ios::binary);
+     if (!out) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return {}; }
+@@ -145,19 +191,26 @@ std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f
+         return s;
+     };
+     const auto str = [&](const char* s) { return le((uint64_t) std::strlen(s), 8) + std::string(s); };
+-    const uint64_t n_kv = f.needs_scale ? 3 : 1;
++    const char* use_marker = marker != nullptr ? marker : f.marker;
++    const bool windowed = values_per_row >= 0;
++    uint64_t n_kv = 1;
++    if (use_marker != nullptr) ++n_kv;
++    if (f.needs_scale) ++n_kv;
++    if (windowed) ++n_kv;
+     std::string head = "GGUF" + le(3u, 4) + le(1ull, 8) + le(n_kv, 8);
+     head += str("general.architecture") + le(8u, 4) + str("strata-ple");
++    if (use_marker != nullptr) head += str("strata.ple.format") + le(8u, 4) + str(use_marker);
+     if (f.needs_scale) {
+         const float scale = 0.75f;
+         uint32_t sb;
+         std::memcpy(&sb, &scale, 4);
+-        head += str("strata.ple.format") + le(8u, 4) + str(f.id == k::PleFormat::NVFP4 ? "nvfp4x16" : "f8_e4m3");
+         head += str("strata.ple.scale") + le(6u, 4) + le(sb, 4);       // 6 = FLOAT32
+     }
++    if (windowed) head += str("strata.ple.values_per_row") + le(4u, 4) + le((uint32_t) values_per_row, 4);   // 4 = UINT32
+     head += str("per_layer_token_embd.weight") + le(2u, 4);
+-    head += le(f.id == k::PleFormat::NVFP4 ? (uint64_t) f.row_bytes : (uint64_t) k::PLE_HEAD_DIM, 8) + le(claimed_rows != 0 ? claimed_rows : (uint64_t) rows, 8);
+-    head += le(gguf_type_id(f.name), 4) + le(0ull, 8);
++    const uint64_t use_ne0 = ne0 != 0 ? ne0 : (use_marker != nullptr ? (uint64_t) f.row_bytes : (uint64_t) k::PLE_HEAD_DIM);
++    head += le(use_ne0, 8) + le(claimed_rows != 0 ? claimed_rows : (uint64_t) rows, 8);
++    head += le(ggml_type >= 0 ? (uint32_t) ggml_type : gguf_type_id(f.name), 4) + le(0ull, 8);
+     while (head.size() % 32) head += '\0';
+     out.write(head.data(), (std::streamsize) head.size());
+     std::vector<uint8_t> r(f.row_bytes);
+@@ -589,10 +642,40 @@ void ram_decode_batch_matches_mmap(const std::string& dir) {
+     std::filesystem::remove(path, rm_ec);
+ }
+ 
++// A marker that does not match the tensor's type, and a window for another geometry, both decode to plausible
++// numbers, so they have to be refused rather than read.
++void marker_and_window_are_refused(const std::string& dir) {
++    const k::PleFormatInfo* e6 = k::ple_format_for_marker("bf16e6");
++    CHECK(e6 != nullptr && e6->id == k::PleFormat::BF16_E6, "\"bf16e6\" is not a format marker");
++    CHECK(k::ple_format_for_marker("f8_e4m3") != nullptr && k::ple_format_for_marker("nvfp4x16") != nullptr, "a published marker lost");
++    CHECK(k::ple_format_for_marker("bf16e9") == nullptr, "an unset marker resolved to a format");
++    if (e6 == nullptr) return;
++    struct Case { const char* what; const char* marker; uint64_t ne0; long vpr; long type; };
++    const Case cases[] = {
++        {"bf16e6 marker on a BF16-typed tensor", "bf16e6", (uint64_t) k::PLE_HEAD_DIM, -1, 30},
++        {"bf16e6 rows counted as values, not bytes", "bf16e6", (uint64_t) k::PLE_HEAD_DIM, -1, 24},
++        {"values_per_row for another geometry", "bf16e6", 0, 128, 24},
++        {"an unknown marker with no scale to fall back on", "bf16e9", 0, -1, 24},
++    };
++    for (const Case& c : cases) {
++        const std::string path = write_format_table(dir, *e6, 200, 0, c.marker, c.ne0, c.vpr, c.type);
++        if (path.empty()) { CHECK(false, "%s: no table was written", c.what); continue; }
++        k::PleTable t;
++        std::string err;
++        k::PleIoOptions io;
++        io.cache_rows = 0;
++        CHECK(!t.open(path, err, io), "%s: accepted", c.what);
++        CHECK(!err.empty(), "%s: refused without a message", c.what);
++        std::filesystem::remove(path);
++    }
++}
++
+ void all_formats_round_trip(const std::string& dir) {
+     ram_decode_batch_matches_mmap(dir);
+     ple_files_are_told_from_model_shards(dir);     // #6026: which --ple-gguf files stay out of the dense shard list
+     bf16_widening_is_exact();                      // BF16's own claim: a shift, exact for every pattern
++    bf16e6_is_the_same_values_smaller();           // the lossless claim of the narrowed exponent plane
++    marker_and_window_are_refused(dir);
+     bad_sizes_are_refused(dir);
+     prefetched_keys_are_reused(dir);
+     table_is_consistent_under_concurrent_use(dir);
+@@ -600,8 +683,8 @@ void all_formats_round_trip(const std::string& dir) {
+     for (int i = 0; i < k::ple_format_count(); ++i) {
+         const k::PleFormatInfo& f = k::ple_formats()[i];
+         CHECK((int) f.id == i, "%s: the table is not in PleFormat order", f.name);
+-        // NVFP4 and F8_E4M3 are both I8 bytes: the type finds the FP8 entry, `strata.ple.format` picks NVFP4 in PleTable::open
+-        const k::PleFormatInfo* want = f.id == k::PleFormat::NVFP4 ? &k::ple_format_info(k::PleFormat::F8_E4M3) : &f;
++        // every marker format's GGUF type is "I8": the type alone finds the FP8 entry, the marker picks the real one
++        const k::PleFormatInfo* want = f.marker != nullptr ? &k::ple_format_info(k::PleFormat::F8_E4M3) : &f;
+         CHECK(k::ple_format_for_type(f.gguf_type) == want, "%s: type lookup", f.name);
+         format_round_trip(dir, f, 2000);
+     }
+diff --git a/terminal/tools/ple_bf16_pack.py b/terminal/tools/ple_bf16_pack.py
+new file mode 100644
+index 000000000..2741ab3d9
+--- /dev/null
++++ b/terminal/tools/ple_bf16_pack.py
+@@ -0,0 +1,251 @@
++"""tools/ple_bf16_pack.py - the PLE n-gram table at full BF16 precision, in 281 bytes a row instead of 320.
++
++    python tools/ple_bf16_pack.py --in  <ple-bf16.gguf>       --out <ple-bf16e6.gguf>
++    python tools/ple_bf16_pack.py --raw ple_ngram_shard_*.bin --out <ple-bf16e6.gguf>
++
++A trained n-gram table does not use the exponent field: over 4M rows of the checkpoint's own table the whole table
++spans 35 of the 256 exponent codes and the worst row spans 33, while the mantissa is full 7-bit noise. Keeping
++sign and mantissa as one byte a value and the exponent as a 6-bit offset from that row's own minimum is therefore
++lossless, and it is the end of the road: the values carry 10.53 bits of entropy a piece, so 281 bytes a row is
++exact and only losing mantissa bits goes below it. (5 bits is not enough: one row in four million needs 33.)
++
++The output is a one-tensor GGUF the engine reads with `--ple-gguf`: `per_layer_token_embd.weight`, type I8
++holding the packed rows, `ne = [row_bytes, rows]` (the row is stated in bytes, as NVFP4's is), and
++`strata.ple.format` = "bf16e6". See `bf16e6_dequant_row` in engine/include/strata/kernels/ngram.hpp for the row
++layout.
++
++Nothing is rounded. Every chunk is decoded again after it is packed and compared to the source value for value,
++and a row whose exponents span more than 63 stops the run: a code that wrapped would decode to a perfectly
++plausible embedding.
++"""
++import argparse
++import json
++import pathlib
++import struct
++import sys
++
++import numpy as np
++
++GGUF_TYPE_STRING, GGUF_TYPE_U32 = 8, 4
++GGML_TYPE_I8 = 24
++ALIGN = 32
++ROWS_PER_CHUNK = 1 << 16
++
++
++def gguf_string(s):
++    b = s.encode("utf-8")
++    return struct.pack("<Q", len(b)) + b
++
++
++def kv_string(key, val):
++    return gguf_string(key) + struct.pack("<I", GGUF_TYPE_STRING) + gguf_string(val)
++
++
++def kv_u32(key, val):
++    return gguf_string(key) + struct.pack("<I", GGUF_TYPE_U32) + struct.pack("<I", val)
++
++
++def read_gguf_bf16_table(path):
++    """(rows, dim, data_offset) of a GGUF holding `per_layer_token_embd.weight` as BF16."""
++
++    def rstr(f):
++        n = struct.unpack("<Q", f.read(8))[0]
++        return f.read(n).decode("utf-8")
++
++    with open(path, "rb") as f:
++        if f.read(4) != b"GGUF":
++            sys.exit("%s is not GGUF" % path)
++        version = struct.unpack("<I", f.read(4))[0]
++        n_tensors = struct.unpack("<Q", f.read(8))[0]
++        n_kv = struct.unpack("<Q", f.read(8))[0]
++        if version != 3:
++            sys.exit("%s is GGUF v%d; this tool reads v3" % (path, version))
++        for _ in range(n_kv):
++            rstr(f)
++            t = struct.unpack("<I", f.read(4))[0]
++            if t == 9:  # ARRAY
++                et = struct.unpack("<I", f.read(4))[0]
++                n = struct.unpack("<Q", f.read(8))[0]
++                for _ in range(n):
++                    if et == GGUF_TYPE_STRING:
++                        rstr(f)
++                    else:
++                        f.read({0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}[et])
++            elif t == GGUF_TYPE_STRING:
++                rstr(f)
++            else:
++                f.read({0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}[t])
++        name, dims, gtype = None, None, None
++        for _ in range(n_tensors):
++            nm = rstr(f)
++            nd = struct.unpack("<I", f.read(4))[0]
++            d = [struct.unpack("<Q", f.read(8))[0] for _ in range(nd)]
++            ty = struct.unpack("<I", f.read(4))[0]
++            off = struct.unpack("<Q", f.read(8))[0]
++            if nm == "per_layer_token_embd.weight":
++                name, dims, gtype, off = nm, d, ty, off
++        if name is None:
++            sys.exit("%s has no per_layer_token_embd.weight" % path)
++        if gtype != 30:  # BF16: only an exact BF16 table can be packed without rounding
++            sys.exit("%s: per_layer_token_embd.weight is GGML type %d, not BF16 (30); packing a table that is"
++                     " already quantized (Q8_0, FP8, IQ4_NL) would keep its error and cost more bytes" % (path, gtype))
++        if len(dims) != 2 or dims[0] not in (128, 160):
++            sys.exit("%s: unexpected table shape %s" % (path, dims))
++        align = 32
++        header_end = f.tell()
++        data_start = header_end + (-header_end % align)
++        rows = dims[1]
++        want = rows * dims[0] * 2
++        if path.stat().st_size - data_start < want:
++            sys.exit("%s: %d rows x %d BF16 do not fit the file (%d bytes after data_start %d)"
++                     % (path, rows, dims[0], path.stat().st_size - data_start, data_start))
++        return rows, dims[0], data_start
++
++
++def pack_chunk(v, dim):
++    """v: (rows, dim) uint16 of bf16 bits -> packed rows. Raises if a row does not fit the window."""
++    exp = (v >> 7) & 0xFF
++    base = exp.min(axis=1)
++    span = exp.max(axis=1) - base
++    bad = np.nonzero(span > 63)[0]
++    if bad.size:
++        r = int(bad[0])
++        raise ValueError("row %d spans exponents %d..%d, more than a 6-bit code holds" % (r, int(base[r]), int(base[r]) + int(span[r])))
++    special = np.nonzero(((exp == 0) | (exp == 255)).any(axis=1))[0]
++    if special.size:
++        raise ValueError("row %d holds a zero, denormal or NaN bf16; this format has no room for them" % int(special[0]))
++    code = (exp - base[:, None]).astype(np.uint8)
++    out = np.zeros((v.shape[0], 1 + dim * 3 // 4 + dim), dtype=np.uint8)
++    out[:, 0] = base
++    plane = out[:, 1:1 + dim * 3 // 4]
++    g = code.reshape(v.shape[0], dim // 4, 4)          # four values to three bytes
++    for j in range(4):
++        bit = 6 * j
++        b, off = bit // 8, bit % 8
++        shift = (g[:, :, j].astype(np.uint16) << off).astype(np.uint8)
++        col = np.arange(dim // 4) * 3 + b
++        np.add.at(plane, (slice(None), col), shift)
++        if off > 2:
++            hi = (g[:, :, j].astype(np.uint16) >> (8 - off)).astype(np.uint8)
++            np.add.at(plane, (slice(None), col + 1), hi)
++    out[:, 1 + dim * 3 // 4:] = (((v >> 8) & 0x80) | (v & 0x7F)).astype(np.uint8)
++    return out
++
++
++def unpack_chunk(packed, dim):
++    """the packer's own decoder, written from the row layout and used only to verify what was written."""
++    base = packed[:, 0].astype(np.uint16)
++    plane = packed[:, 1:1 + dim * 3 // 4]
++    vals = packed[:, 1 + dim * 3 // 4:]
++    n = packed.shape[0]
++    exp = np.zeros((n, dim), dtype=np.uint16)
++    for j in range(dim):
++        bit = 6 * j
++        b, off = bit // 8, bit % 8
++        g = plane[:, b].astype(np.uint16)
++        if off > 2:
++            g |= plane[:, b + 1].astype(np.uint16) << 8
++        exp[:, j] = (g >> off) & 63
++    exp += base[:, None]
++    return ((vals.astype(np.uint16) & 0x80) << 8) | (exp << 7) | (vals.astype(np.uint16) & 0x7F)
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
++    src = ap.add_mutually_exclusive_group(required=True)
++    src.add_argument("--in", dest="src_gguf", help="a GGUF holding the table as BF16")
++    src.add_argument("--raw", nargs="+", help="raw row-major bf16 shards (ple_ngram_shard_*.bin)")
++    ap.add_argument("--meta", help="a ple_ngram_meta.json next to --raw (rows and dim)")
++    ap.add_argument("--rows", type=int, help="row count with --raw, when there is no --meta")
++    ap.add_argument("--dim", type=int, help="values a row holds with --raw, when there is no --meta")
++    ap.add_argument("--out", required=True)
++    ap.add_argument("--limit-rows", type=int, help="pack at most N rows (a trial run)")
++    ap.add_argument("--start-row", type=int, help="start here instead of row 0, to spot-check a known row")
++    a = ap.parse_args()
++
++    sources = []          # (path, first_row, last_row, data_offset)
++    first_row = a.start_row if a.start_row else 0
++    if a.src_gguf:
++        p = pathlib.Path(a.src_gguf)
++        rows, dim, off = read_gguf_bf16_table(p)
++        sources.append((p, first_row, rows, off))
++    else:
++        if a.meta:
++            m = json.loads(pathlib.Path(a.meta).read_text(encoding="utf-8"))
++            dim, rows = int(m["dim"]), int(m["num_rows"])
++            if m.get("dtype") != "bfloat16":
++                sys.exit("%s: dtype %s, not bfloat16" % (a.meta, m.get("dtype")))
++        else:
++            dim, rows = a.dim, a.rows
++        if not dim or not rows:
++            sys.exit("--raw needs --meta, or both --rows and --dim")
++        at = 0
++        for shard in a.raw:
++            p = pathlib.Path(shard)
++            n = p.stat().st_size // (dim * 2)
++            sources.append((p, at, at + n, 0))
++            at += n
++        if at != rows:
++            sys.exit("the shards hold %d rows, the metadata says %d" % (at, rows))
++    if dim % 4:
++        sys.exit("dim %d is not a multiple of 4; the 6-bit plane packs 4 values into 3 bytes" % dim)
++    last = min(rows, first_row + a.limit_rows) if a.limit_rows else rows
++    n_out = last - first_row
++    row_bytes = dim + dim * 3 // 4 + 1
++
++    out = pathlib.Path(a.out)
++    out.parent.mkdir(parents=True, exist_ok=True)
++    tmp = out.with_suffix(out.suffix + ".part")
++    kvs = [kv_string("general.architecture", "strata-ple"),
++           kv_string("general.name", "PLE n-gram table, BF16 values with a 6-bit exponent plane"),
++           kv_string("strata.ple.format", "bf16e6"),
++           kv_u32("strata.ple.values_per_row", dim)]
++    head = b"GGUF" + struct.pack("<IQQ", 3, 1, len(kvs)) + b"".join(kvs)
++    head += gguf_string("per_layer_token_embd.weight") + struct.pack("<I", 2) + struct.pack("<QQ", row_bytes, n_out)
++    head += struct.pack("<I", GGML_TYPE_I8) + struct.pack("<Q", 0)
++    head += b"\0" * ((-len(head)) % ALIGN)
++
++    print("rows %d..%d: %d rows x %d values -> %d B a row (%.2f GB), source BF16 would be %.2f GB"
++          % (first_row, last, n_out, dim, row_bytes, n_out * row_bytes / 1e9, n_out * dim * 2 / 1e9), flush=True)
++    gmin, gmax, worst_span, written = 255, 0, 0, 0
++    with open(tmp, "wb") as w:
++        w.write(head)
++        for path, first, upto, data_off in sources:
++            start, upto = max(first, first_row), min(upto, last)
++            if start >= upto:
++                continue
++            with open(path, "rb") as f:
++                f.seek(data_off + start * dim * 2)
++                at = start
++                while at < upto:
++                    n = min(ROWS_PER_CHUNK, upto - at)
++                    raw = f.read(n * dim * 2)
++                    if len(raw) != n * dim * 2:
++                        sys.exit("short read in %s at row %d" % (path, at))
++                    v = np.frombuffer(raw, dtype="<u2").reshape(n, dim)
++                    exp = (v >> 7) & 0xFF
++                    b = exp.min(axis=1)
++                    gmin, gmax = min(gmin, int(exp.min())), max(gmax, int(exp.max()))
++                    worst_span = max(worst_span, int((exp.max(axis=1) - b).max()))
++                    try:
++                        packed = pack_chunk(v, dim)
++                    except ValueError as e:
++                        sys.exit("%s: row %d: %s" % (path, at, e))
++                    back = unpack_chunk(packed, dim)
++                    if not np.array_equal(back, v):
++                        bad = int(np.nonzero((back != v).any(axis=1))[0][0])
++                        sys.exit("%s row %d: the packed row does not decode back to the source (first bad row %d)"
++                                 % (path, at, bad))
++                    w.write(packed.tobytes())
++                    written += n
++                    at += n
++            print("  %d/%d rows" % (written, n_out), flush=True)
++    if written != n_out or tmp.stat().st_size != len(head) + written * row_bytes:
++        sys.exit("size check failed: %d rows written, file %d bytes, header %d" % (written, tmp.stat().st_size, len(head)))
++    tmp.replace(out)
++    print("wrote %s: %d rows x %d B, header %d B; exponents %d..%d, worst row span %d, decoded back to the"
++          " source value for value" % (out, written, row_bytes, len(head), gmin, gmax, worst_span))
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.56.1
+
