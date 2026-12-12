@@ -1,28 +1,30 @@
-From b0cb95b948521cd7ffa3fc29b3d15ec9a23ea544 Mon Sep 17 00:00:00 2001
+From f68a07127260323e26fb3197b1dc83c6f3f85cd3 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Fri, 11 Dec 2026 07:33:54 +0100
-Subject: [PATCH] feat(ple): read a lossless BF16 table with a 6-bit exponent
- plane
+Subject: [PATCH 2/9] feat(ple): read a lossless BF16 table with a 6-bit
+ exponent plane
 
 BF16-E6 keeps sign and mantissa as one byte a value and the exponent as a 6-bit offset from that row's own minimum: 281 bytes where a BF16 row is 320, 225 where it is 256. tools/ple_bf16_pack.py checks the window over every value it writes, since a code that wrapped decodes to a plausible embedding; the engine trusts the row base the way it trusts a Q8_0 block scale.
 
 `strata.ple.format` now selects any marker format from `ple_formats()` instead of the hard-coded nvfp4x16 case, and a marker format's tensor states its rows in bytes with `strata.ple.values_per_row` saying how many values they hold.
+
+(cherry picked from commit 259086074da5b154cf8b151a80982da75ce4b171)
 ---
  engine/CMakeLists.txt                    |   3 +
  engine/include/strata/kernels/ngram.hpp  |  31 ++-
  engine/src/kernels/ngram.cpp             |  89 ++++++--
  engine/src/kernels/ple_bf16e6_parity.cpp | 154 ++++++++++++++
- engine/src/ngram/ple_reader_test.cpp     | 101 ++++++++-
+ engine/src/ngram/ple_reader_test.cpp     | 104 +++++++++-
  terminal/tools/ple_bf16_pack.py          | 251 +++++++++++++++++++++++
- 6 files changed, 596 insertions(+), 33 deletions(-)
+ 6 files changed, 599 insertions(+), 33 deletions(-)
  create mode 100644 engine/src/kernels/ple_bf16e6_parity.cpp
  create mode 100644 terminal/tools/ple_bf16_pack.py
 
 diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
-index 3362ab702..f7fdd0e3c 100644
+index 7b3070346..f6be785cb 100644
 --- a/engine/CMakeLists.txt
 +++ b/engine/CMakeLists.txt
-@@ -978,6 +978,9 @@ if(STRATA_NATIVE_EXPERTS)
+@@ -970,6 +970,9 @@ if(STRATA_NATIVE_EXPERTS)
      # #291: the FP8 PLE table (tools/ple_fp8_pack.py) through PleTable vs the checkpoint's own values
      add_executable(ple_fp8_parity src/kernels/ple_fp8_parity.cpp)
      target_link_libraries(ple_fp8_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -426,7 +428,7 @@ index 000000000..b09bab8f1
 +    return g_fail ? 1 : 0;
 +}
 diff --git a/engine/src/ngram/ple_reader_test.cpp b/engine/src/ngram/ple_reader_test.cpp
-index 48731fe50..014e90d4a 100644
+index 48731fe50..5be894162 100644
 --- a/engine/src/ngram/ple_reader_test.cpp
 +++ b/engine/src/ngram/ple_reader_test.cpp
 @@ -122,20 +122,66 @@ void bf16_widening_is_exact() {
@@ -530,7 +532,7 @@ index 48731fe50..014e90d4a 100644
      while (head.size() % 32) head += '\0';
      out.write(head.data(), (std::streamsize) head.size());
      std::vector<uint8_t> r(f.row_bytes);
-@@ -589,10 +642,40 @@ void ram_decode_batch_matches_mmap(const std::string& dir) {
+@@ -589,10 +642,43 @@ void ram_decode_batch_matches_mmap(const std::string& dir) {
      std::filesystem::remove(path, rm_ec);
  }
  
@@ -543,10 +545,13 @@ index 48731fe50..014e90d4a 100644
 +    CHECK(k::ple_format_for_marker("bf16e9") == nullptr, "an unset marker resolved to a format");
 +    if (e6 == nullptr) return;
 +    struct Case { const char* what; const char* marker; uint64_t ne0; long vpr; long type; };
++    // The window case has to name a width this build does not compile: rows here hold PLE_HEAD_DIM values, so
++    // the wrong count is whichever of 128 and 160 the shape does not use (flash_next builds run 160, q4_lite 128).
++    const long other_vpr = k::PLE_HEAD_DIM == 128 ? 160 : 128;
 +    const Case cases[] = {
 +        {"bf16e6 marker on a BF16-typed tensor", "bf16e6", (uint64_t) k::PLE_HEAD_DIM, -1, 30},
 +        {"bf16e6 rows counted as values, not bytes", "bf16e6", (uint64_t) k::PLE_HEAD_DIM, -1, 24},
-+        {"values_per_row for another geometry", "bf16e6", 0, 128, 24},
++        {"values_per_row for another geometry", "bf16e6", 0, other_vpr, 24},
 +        {"an unknown marker with no scale to fall back on", "bf16e9", 0, -1, 24},
 +    };
 +    for (const Case& c : cases) {
@@ -571,7 +576,7 @@ index 48731fe50..014e90d4a 100644
      bad_sizes_are_refused(dir);
      prefetched_keys_are_reused(dir);
      table_is_consistent_under_concurrent_use(dir);
-@@ -600,8 +683,8 @@ void all_formats_round_trip(const std::string& dir) {
+@@ -600,8 +686,8 @@ void all_formats_round_trip(const std::string& dir) {
      for (int i = 0; i < k::ple_format_count(); ++i) {
          const k::PleFormatInfo& f = k::ple_formats()[i];
          CHECK((int) f.id == i, "%s: the table is not in PleFormat order", f.name);
