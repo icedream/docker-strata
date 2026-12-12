@@ -1,14 +1,12 @@
-From f68a07127260323e26fb3197b1dc83c6f3f85cd3 Mon Sep 17 00:00:00 2001
+From a217bd1095c68a273f9e34c2d83bbc23d1068b45 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Fri, 11 Dec 2026 07:33:54 +0100
-Subject: [PATCH 2/9] feat(ple): read a lossless BF16 table with a 6-bit
- exponent plane
+Subject: [PATCH] feat(ple): read a lossless BF16 table with a 6-bit exponent
+ plane
 
 BF16-E6 keeps sign and mantissa as one byte a value and the exponent as a 6-bit offset from that row's own minimum: 281 bytes where a BF16 row is 320, 225 where it is 256. tools/ple_bf16_pack.py checks the window over every value it writes, since a code that wrapped decodes to a plausible embedding; the engine trusts the row base the way it trusts a Q8_0 block scale.
 
 `strata.ple.format` now selects any marker format from `ple_formats()` instead of the hard-coded nvfp4x16 case, and a marker format's tensor states its rows in bytes with `strata.ple.values_per_row` saying how many values they hold.
-
-(cherry picked from commit 259086074da5b154cf8b151a80982da75ce4b171)
 ---
  engine/CMakeLists.txt                    |   3 +
  engine/include/strata/kernels/ngram.hpp  |  31 ++-
