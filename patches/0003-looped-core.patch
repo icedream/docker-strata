@@ -1,4 +1,4 @@
-From 2d64cc5615e0c1faa04ed63f16601ab12f95e07a Mon Sep 17 00:00:00 2001
+From 0e85e0a09823bd1206b6bfca3faba5cd9e2b195a Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Sun, 6 Dec 2026 04:33:50 +0100
 Subject: [PATCH 3/9] build(hip): compile the looped core for the flash_next
@@ -8,17 +8,25 @@ Upstream v0.2.27 arms STRATA_WITH_LOOP for the q4_lite shape only. The adapter a
 come from the checkpoint's own json, so the looped-core text is geometry-independent; a build with
 STRATA_LOOPED_CORE=1 now compiles it into any geometry. Inert without the variable.
 
-Upstream-PR: https://github.com/Niko1221/Strata/pull/7673
+Upstream-PR: https://github.com/Niko1221/Strata/pull/7673 (merged; upstream still gates the compile on STRATA_GEOMETRY STREQUAL "q4_lite")
 ---
- Dockerfile.hip        | 2 +-
+ Dockerfile.hip        | 3 ++-
  engine/CMakeLists.txt | 8 ++++++++
- 2 files changed, 9 insertions(+), 1 deletion(-)
+ 2 files changed, 10 insertions(+), 1 deletion(-)
 
 diff --git a/Dockerfile.hip b/Dockerfile.hip
-index 6c3f07767..3640d4973 100644
+index 6c3f07767..43b6de54d 100644
 --- a/Dockerfile.hip
 +++ b/Dockerfile.hip
-@@ -147,7 +147,7 @@ PYEOF
+@@ -83,6 +83,7 @@ COPY . .
+ ARG HIP_ARCHITECTURES=gfx1100
+ ARG BUILD_VISION=none            # none | cpu | gpu
+ ARG BUILD_INKLING=0              # 1 also builds strata-inkling (Inkling-2-Mini) from the same build tree
++ARG BUILD_LOOP=0                 # 1 compiles the looped-core adapter (--loop-adapter) into this geometry
+ # The hipBLASLt the shipped tuning table was calibrated for. The build stops if the base
+ # image carries a different one, rather than silently losing the tuned prefill path.
+ ARG EXPECTED_HIPBLASLT=1.2.2
+@@ -147,7 +148,7 @@ PYEOF
  # (build_vision_hip, setup.py:4431): it names the program strata-vision-hip, needs
  # STRATA_VISION_HIP_ARCHS, and refuses STRATA_VISION_CUDA next to STRATA_VISION_HIP
  # (tools/vision/CMakeLists.txt:22,28) - the two are different programs now.

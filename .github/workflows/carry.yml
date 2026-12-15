@@ -69,6 +69,17 @@ jobs:
             exit 0
           fi
           git clone --quiet "https://github.com/${UPSTREAM_REPO}" up
+          # Materialise the old chain first. A patch whose preimage blob is another site
+          # patch's output does not exist in a bare upstream clone, and git am -3 needs that
+          # blob to build a fake ancestor. Without it, one changed context line anywhere in a
+          # file two patches touch fails the whole patch, healthy hunks in other files too.
+          oldsha="${{ steps.scope.outputs.oldsha }}"
+          if [ -n "$oldsha" ] && git -C up cat-file -e "${oldsha}^{commit}" 2>/dev/null; then
+            git -C up checkout -q -B carry-old "$oldsha"
+            for p in patches/*.patch; do
+              git -C up am -q "$GITHUB_WORKSPACE/$p" || break
+            done
+          fi
           git -C up checkout -q "$ref"
           base=$(git -C up rev-parse HEAD)
           git -C up config user.name "github-actions[bot]"
@@ -141,6 +152,23 @@ jobs:
           NEW_SHA: "${{ steps.rebase.outputs.sha }}"
           NEW_RELEASE: "${{ steps.scope.outputs.new }}"
         run: python3 .github/carry-rescue.py
+
+      - name: Assert the build args are declared
+        if: steps.scope.outputs.skip != '1' && steps.rebase.outputs.skip != '1' && (steps.rebase.outputs.conflict != '1' || steps.rescue.outputs.resolved == '1')
+        run: |
+          set -eu
+          # build.sh passes these to docker build for every variant. An ARG declaration lost
+          # from the recipe leaves the build-arg unconsumed and the variant builds without it,
+          # with nothing but a Docker warning to show for it.
+          fail=0
+          for v in plain looped q4lite; do
+            dockerfile=$(./build.sh dockerfile "$v")
+            for a in $(./build.sh args "$v" v r | sed -n 's/^\([A-Z_][A-Z0-9_]*\)=.*/\1/p'); do
+              git -C up show "HEAD:$dockerfile" | grep -q "^ARG $a\b" || {
+                echo "$v: $dockerfile declares no ARG $a" >&2; fail=1; }
+            done
+          done
+          exit "$fail"
 
       - name: Commit the carry
         if: steps.scope.outputs.skip != '1' && steps.rebase.outputs.skip != '1' && (steps.rebase.outputs.conflict != '1' || steps.rescue.outputs.resolved == '1')

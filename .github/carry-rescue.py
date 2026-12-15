@@ -52,6 +52,49 @@ def trailer_of(text):
     return m[-1] if m else None
 
 
+def per_file(text):
+    """{path: (added, removed, [added lines])} from the patch's diff body."""
+    out, cur = {}, None
+    for line in text.splitlines():
+        m = re.match(r"^diff --git a/(\S+) b/", line)
+        if m:
+            cur = m.group(1)
+            out.setdefault(cur, [0, 0, []])
+            continue
+        if cur is None:
+            continue
+        if line.startswith("+++") or line.startswith("---"):
+            continue
+        if line.startswith("+"):
+            out[cur][0] += 1
+            out[cur][2].append(line[1:])
+        elif line.startswith("-"):
+            out[cur][1] += 1
+    return out
+
+
+def validate_rewrite(original, candidate, new_sha):
+    """A rewrite may move context and renumber lines. It may not lose the patch's work.
+
+    git am -3 accepts a rewrite that dropped a hunk outright, which is how a build knob
+    disappeared from a recipe while its consumer stayed behind. Returns "" when the
+    candidate keeps every addition of the original, or a reason to reject it.
+    """
+    old, new = per_file(original), per_file(candidate)
+    for path, (adds, dels, _) in old.items():
+        ca, cd, _ = new.get(path, (0, 0, []))
+        if ca < adds or cd < dels:
+            return f"{path}: carries {ca}+/{cd}- where the patch has {adds}+/{dels}-"
+    for path, (_, _, lines) in old.items():
+        kept = set(new.get(path, (0, 0, []))[2])
+        upstream = git("show", f"{new_sha}:{path}", check=False)
+        upstream = upstream.stdout if upstream.returncode == 0 else ""
+        for line in lines:
+            if line.strip() and line not in kept and line not in upstream:
+                return f"{path}: added line lost: {line.strip()[:80]}"
+    return ""
+
+
 def norm(text):
     text = re.sub(r"\[PATCH( [0-9]+/[0-9]+)?\]", "[PATCH]", text)
     return "\n".join(
@@ -158,6 +201,10 @@ def main():
             m = re.search(r"PATCH_BEGIN\s*\n(.*?)\n\s*PATCH_END", reply, re.S)
             if not m:
                 failure = "no PATCH_BEGIN/PATCH_END in reply"
+                continue
+            problem = validate_rewrite(text, m.group(1), new_sha)
+            if problem:
+                failure = f"rewrite rejected: {problem}"
                 continue
             open("/tmp/candidate.patch", "w").write(m.group(1) + "\n")
             if try_am("/tmp/candidate.patch").returncode == 0:
