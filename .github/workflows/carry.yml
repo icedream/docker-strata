@@ -69,21 +69,27 @@ jobs:
             exit 0
           fi
           git clone --quiet "https://github.com/${UPSTREAM_REPO}" up
+          # git am commits, and a fresh clone carries no identity; set it before the first am.
+          git -C up config user.name "github-actions[bot]"
+          git -C up config user.email "github-actions[bot]@users.noreply.github.com"
           # Materialise the old chain first. A patch whose preimage blob is another site
           # patch's output does not exist in a bare upstream clone, and git am -3 needs that
           # blob to build a fake ancestor. Without it, one changed context line anywhere in a
           # file two patches touch fails the whole patch, healthy hunks in other files too.
+          # A materialise failure means the chain does not replay; every 3-way below would
+          # then die on a missing blob, so stop instead of degrading the whole carry.
           oldsha="${{ steps.scope.outputs.oldsha }}"
           if [ -n "$oldsha" ] && git -C up cat-file -e "${oldsha}^{commit}" 2>/dev/null; then
             git -C up checkout -q -B carry-old "$oldsha"
             for p in patches/*.patch; do
-              git -C up am -q "$GITHUB_WORKSPACE/$p" || break
+              git -C up am -q "$GITHUB_WORKSPACE/$p" || {
+                echo "materialise of the old chain failed at $(basename "$p")" >&2
+                exit 1
+              }
             done
           fi
           git -C up checkout -q "$ref"
           base=$(git -C up rev-parse HEAD)
-          git -C up config user.name "github-actions[bot]"
-          git -C up config user.email "github-actions[bot]@users.noreply.github.com"
           : > verdict.txt
           conflict=0
           for p in patches/*.patch; do
