@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+import traceback
 import urllib.request
 
 UP = "up"
@@ -53,13 +54,13 @@ def trailer_of(text):
 
 
 def per_file(text):
-    """{path: (added, removed, [added lines])} from the patch's diff body."""
+    """{path: (added, removed, [added lines], [removed lines])} from the patch's diff body."""
     out, cur = {}, None
     for line in text.splitlines():
         m = re.match(r"^diff --git a/(\S+) b/", line)
         if m:
             cur = m.group(1)
-            out.setdefault(cur, [0, 0, []])
+            out.setdefault(cur, [0, 0, [], []])
             continue
         if cur is None:
             continue
@@ -70,6 +71,7 @@ def per_file(text):
             out[cur][2].append(line[1:])
         elif line.startswith("-"):
             out[cur][1] += 1
+            out[cur][3].append(line[1:])
     return out
 
 
@@ -77,21 +79,25 @@ def validate_rewrite(original, candidate, new_sha):
     """A rewrite may move context and renumber lines. It may not lose the patch's work.
 
     git am -3 accepts a rewrite that dropped a hunk outright, which is how a build knob
-    disappeared from a recipe while its consumer stayed behind. Returns "" when the
-    candidate keeps every addition of the original, or a reason to reject it.
+    disappeared from a recipe while its consumer stayed behind. Every line the original
+    adds must appear in the candidate or already sit in the upstream base, and every
+    line the original removes must be removed by the candidate or already be gone from
+    the base. A dropped line that is already upstream is not lost work, so the check
+    follows line content, not hunk counts. Returns "" when the candidate keeps the work,
+    or a reason to reject it.
     """
     old, new = per_file(original), per_file(candidate)
-    for path, (adds, dels, _) in old.items():
-        ca, cd, _ = new.get(path, (0, 0, []))
-        if ca < adds or cd < dels:
-            return f"{path}: carries {ca}+/{cd}- where the patch has {adds}+/{dels}-"
-    for path, (_, _, lines) in old.items():
-        kept = set(new.get(path, (0, 0, []))[2])
+    for path, (_, _, added, removed) in old.items():
+        _, _, cadded, cremoved = new.get(path, (0, 0, [], []))
+        kept, undone = set(cadded), set(cremoved)
         upstream = git("show", f"{new_sha}:{path}", check=False)
         upstream = upstream.stdout if upstream.returncode == 0 else ""
-        for line in lines:
+        for line in added:
             if line.strip() and line not in kept and line not in upstream:
                 return f"{path}: added line lost: {line.strip()[:80]}"
+        for line in removed:
+            if line.strip() and line not in undone and line in upstream:
+                return f"{path}: removal lost, line still in the base: {line.strip()[:80]}"
     return ""
 
 
@@ -166,8 +172,16 @@ def try_am(path):
     return r
 
 
+def am_error(r):
+    for line in (r.stderr or "").splitlines():
+        if line.startswith("error:"):
+            return line
+    return ((r.stderr or r.stdout or "").strip() or "git am gave no output")[:200]
+
+
 def main():
     if not os.environ.get("CARRY_API_KEY"):
+        print("rescue: CARRY_API_KEY not set; skipping the model")
         sys.exit(0)  # no rescue configured; the conflict report path stands
     old_sha = os.environ["OLD_SHA"]
     new_sha = os.environ["NEW_SHA"]
@@ -176,6 +190,7 @@ def main():
         for line in open("verdict.txt")
         if line.startswith("CONFLICT: ")
     ]
+    print("rescue: conflicting: " + ", ".join(conflicts))
     notes = []
     rewritten = {}
     for name in conflicts:
@@ -185,7 +200,13 @@ def main():
         prompt = build_prompt(text, old_sha, new_sha)
         failure = ""
         for attempt in (1, 2):
-            reply = call_model(prompt, f"\nLast attempt failed: {failure}" if failure else "")
+            try:
+                reply = call_model(prompt, f"\nLast attempt failed: {failure}" if failure else "")
+            except Exception as e:
+                failure = f"model call failed: {type(e).__name__}: {e}"
+                print(f"{name}: attempt {attempt}: {failure}")
+                traceback.print_exc()
+                continue
             if reply.strip().upper().startswith("DROP"):
                 if git("apply", "--reverse", "--check", path, check=False).returncode == 0:
                     lines = [
@@ -195,25 +216,32 @@ def main():
                     ]
                     open("verdict.txt", "w").write("\n".join(lines) + "\n")
                     notes.append(f"{name} dropped as already upstream")
+                    print(f"{name}: DROP verified by the reverse-apply check")
                     break
                 failure = "DROP rejected: reverse-apply check failed"
+                print(f"{name}: attempt {attempt}: {failure}")
                 continue
             m = re.search(r"PATCH_BEGIN\s*\n(.*?)\n\s*PATCH_END", reply, re.S)
             if not m:
                 failure = "no PATCH_BEGIN/PATCH_END in reply"
+                print(f"{name}: attempt {attempt}: {failure}")
                 continue
             problem = validate_rewrite(text, m.group(1), new_sha)
             if problem:
                 failure = f"rewrite rejected: {problem}"
+                print(f"{name}: attempt {attempt}: {failure}")
                 continue
             open("/tmp/candidate.patch", "w").write(m.group(1) + "\n")
-            if try_am("/tmp/candidate.patch").returncode == 0:
+            r = try_am("/tmp/candidate.patch")
+            if r.returncode == 0:
                 fixed = f"/tmp/fixed-{name}"
                 open(fixed, "w").write(m.group(1) + "\n")
                 rewritten[name] = (fixed, trailer)
                 notes.append(f"{name} rewritten")
+                print(f"{name}: rewrite applied with git am -3")
                 break
-            failure = "candidate did not apply"
+            failure = f"candidate did not apply: {am_error(r)}"
+            print(f"{name}: attempt {attempt}: {failure}")
     if rewritten:
         lines = [
             f"carried: {name} (rewritten)" if l.startswith(f"CONFLICT: {name}") else l
@@ -221,8 +249,10 @@ def main():
         ]
         open("verdict.txt", "w").write("\n".join(lines) + "\n")
     if not notes:
+        print("rescue: nothing survived verification; the carry stays conflicted")
         sys.exit(0)
     if any(l.startswith("CONFLICT: ") for l in open("verdict.txt").read().splitlines()):
+        print("rescue: some conflicts remain; not committing a partial carry")
         sys.exit(0)
 
     # replay the full series in canonical order on top of the new base
