@@ -1,4 +1,4 @@
-From 4fc9efac677c1f75b64cba253f1518fedc8db05a Mon Sep 17 00:00:00 2001
+From f78bff4a52f112025ace3f432a6667cfb690256d Mon Sep 17 00:00:00 2001
 From: icedream <icedream@icedream.tech>
 Date: Sat, 5 Dec 2026 12:06:06 +0100
 Subject: [PATCH 5/9] serve: the #963 tool-loop guard, ported to 0.2.27
@@ -16,7 +16,7 @@ Upstream-PR: https://github.com/Niko1221/Strata/pull/963
  1 file changed, 89 insertions(+)
 
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index 74a9c4e13..8617b575d 100644
+index 462021ba8..e0e9d50d7 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
 @@ -523,6 +523,78 @@ class ReadyDeadline:
@@ -98,7 +98,7 @@ index 74a9c4e13..8617b575d 100644
  # ------------------------------------------------------------------------------------------------ engines
  
  
-@@ -8883,6 +8955,13 @@ def make_handler(svc: Service):
+@@ -8908,6 +8980,13 @@ def make_handler(svc: Service):
              messages, tools, kw = openai_to_messages(req)
              require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
              self._no_local_images(messages)
@@ -112,7 +112,7 @@ index 74a9c4e13..8617b575d 100644
              if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                  tools = None
              force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
-@@ -9227,6 +9306,13 @@ def make_handler(svc: Service):
+@@ -9252,6 +9331,13 @@ def make_handler(svc: Service):
              req = svc.with_shared(req, "anthropic")
              messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
              self._no_local_images(messages)
@@ -126,7 +126,7 @@ index 74a9c4e13..8617b575d 100644
              callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
              if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                  tools = callable_tools = None
-@@ -10459,6 +10545,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -10484,6 +10570,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
          if budget:
              print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                    flush=True)

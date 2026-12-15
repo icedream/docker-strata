@@ -1,4 +1,4 @@
-From 298a435dbd1bcf38ad55d7ccbd898ab87a0eda1e Mon Sep 17 00:00:00 2001
+From 2d64cc5615e0c1faa04ed63f16601ab12f95e07a Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Sun, 6 Dec 2026 04:33:50 +0100
 Subject: [PATCH 3/9] build(hip): compile the looped core for the flash_next
@@ -10,23 +10,15 @@ STRATA_LOOPED_CORE=1 now compiles it into any geometry. Inert without the variab
 
 Upstream-PR: https://github.com/Niko1221/Strata/pull/7673
 ---
- Dockerfile.hip        | 3 ++-
+ Dockerfile.hip        | 2 +-
  engine/CMakeLists.txt | 8 ++++++++
- 2 files changed, 10 insertions(+), 1 deletion(-)
+ 2 files changed, 9 insertions(+), 1 deletion(-)
 
 diff --git a/Dockerfile.hip b/Dockerfile.hip
-index 6c3f07767..43b6de54d 100644
+index 6c3f07767..3640d4973 100644
 --- a/Dockerfile.hip
 +++ b/Dockerfile.hip
-@@ -83,6 +83,7 @@ COPY . .
- ARG HIP_ARCHITECTURES=gfx1100
- ARG BUILD_VISION=none            # none | cpu | gpu
- ARG BUILD_INKLING=0              # 1 also builds strata-inkling (Inkling-2-Mini) from the same build tree
-+ARG BUILD_LOOP=0                 # 1 compiles the looped-core adapter (--loop-adapter) into this geometry
- # The hipBLASLt the shipped tuning table was calibrated for. The build stops if the base
- # image carries a different one, rather than silently losing the tuned prefill path.
- ARG EXPECTED_HIPBLASLT=1.2.2
-@@ -147,7 +148,7 @@ PYEOF
+@@ -147,7 +147,7 @@ PYEOF
  # (build_vision_hip, setup.py:4431): it names the program strata-vision-hip, needs
  # STRATA_VISION_HIP_ARCHS, and refuses STRATA_VISION_CUDA next to STRATA_VISION_HIP
  # (tools/vision/CMakeLists.txt:22,28) - the two are different programs now.
@@ -36,12 +28,12 @@ index 6c3f07767..43b6de54d 100644
  
  archs = [a for a in os.environ.get("HIP_ARCHITECTURES", "gfx1100").replace(",", ";").split(";") if a]
 diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
-index 56f7b8d02..20fa2e7ae 100644
+index 02fbb01e1..6c1c9fea8 100644
 --- a/engine/CMakeLists.txt
 +++ b/engine/CMakeLists.txt
 @@ -12,6 +12,14 @@
  cmake_minimum_required(VERSION 3.24)
- project(strata VERSION 0.1.79 LANGUAGES CXX)
+ project(strata VERSION 0.1.80 LANGUAGES CXX)
  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 +# Site build: the looped-core adapter (--loop-adapter) compiles for any geometry when STRATA_LOOPED_CORE=1.
 +# Upstream arms it for the q4_lite shape only; the adapter and the core range come from the checkpoint's own

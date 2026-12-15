@@ -1,4 +1,4 @@
-From 5055cf77db043eecd070cb3f4326759ba458e43d Mon Sep 17 00:00:00 2001
+From a87cca416ff5887e993fbca361a890ad076e7a9b Mon Sep 17 00:00:00 2001
 From: moro-mugi <251389679+moro-mugi@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 16:55:18 +0100
 Subject: [PATCH 8/9] lora: load llama.cpp adapter GGUFs and switch them per
@@ -2729,7 +2729,7 @@ index 9f06c01b5..363a5a806 100644
                      const ConvCheckpoint* best = nullptr;
                      size_t best_at = 0;   // its place in `checks` (STRATA_SLOT_CKPT_MOVE)
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index 8617b575d..6e33890bf 100644
+index e0e9d50d7..2e556e5a4 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
 @@ -1769,7 +1769,11 @@ class StrataEngine:
@@ -2745,7 +2745,7 @@ index 8617b575d..6e33890bf 100644
  
      def _send(self, text: str):
          btrace("send>", text[:60])
-@@ -7149,6 +7153,7 @@ class Service:
+@@ -7174,6 +7178,7 @@ class Service:
                              pcie_share = round(last["offloaded"] / routed, 3) \
                                  if last.get("offloaded") is not None and routed else None
                              seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
@@ -2753,7 +2753,7 @@ index 8617b575d..6e33890bf 100644
                              if (inkling_images or (hy4_images and (getattr(self, "ling32", False) or getattr(self, "q4s", False)))) and not admission_rejected and finish != "cancel":
                                  # Inkling's and Ling-3.2-Air's pictures are ONE placeholder id each in `ids`; the engine expands them to the picture's tokens and its DONE line
                                  # counts those (the prompt it really read): that is the prompt_tokens a client is told
-@@ -7157,6 +7162,8 @@ class Service:
+@@ -7182,6 +7187,8 @@ class Service:
                                  "id": request_id,
                                  "projection": (sampling or {}).get("experimental_speed_projection") is not False
                                  if loaded else None,
