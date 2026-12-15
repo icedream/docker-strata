@@ -1,0 +1,1044 @@
+From 6bcd669b141d57ef87823965a930b657e0906abe Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Tue, 15 Dec 2026 09:58:17 +0100
+Subject: [PATCH] lora: select adapters per request over a fixed union of
+ tables
+
+---
+ .../strata/core/conversation_cache.hpp        |  42 +--
+ .../include/strata/core/conversation_file.hpp |   3 +-
+ .../strata/core/conversation_snapshot.hpp     |   2 +-
+ .../strata/core/conversation_spill.hpp        |  18 +-
+ engine/include/strata/kernels/lora.hpp        |  22 +-
+ engine/src/core/conversation_file.cpp         |   6 +-
+ engine/src/kernels/cuda/lora.cu               |  51 ++++
+ engine/src/kernels/lora_parity.cpp            |  51 ++++
+ engine/src/program/generate.cpp               | 242 +++++++++++++++---
+ terminal/serve/server.py                      |  27 +-
+ terminal/serve/server_parts/http_api.py       |  17 +-
+ terminal/serve/test_server.py                 |   5 +-
+ 12 files changed, 408 insertions(+), 78 deletions(-)
+
+diff --git a/engine/include/strata/core/conversation_cache.hpp b/engine/include/strata/core/conversation_cache.hpp
+index 82b19fd56..a9e21ae59 100644
+--- a/engine/include/strata/core/conversation_cache.hpp
++++ b/engine/include/strata/core/conversation_cache.hpp
+@@ -24,6 +24,12 @@
+ 
+ namespace strata::core {
+ 
++/// The LoRA adapters a request runs under: bit i is the i-th file `--lora` installed, 0 = none of them.  The loader owns
++/// the set, so `lora_all` is written once, before the first capture, and read ever after: it is the selection a caller
++/// that names none runs under, and what a saved image's single "adapters applied" bit means when it is read back (an
++/// image saved by a build that has no adapters round-trips as 0 either way).
++inline uint64_t lora_all = 0;
++
+ /// #5697: hands the memory this process freed back to the system where the C library keeps it in its heap (glibc:
+ /// malloc_trim, every arena; freed pages inside the heap are released, not only its top).  MemAvailable, which the
+ /// RAM gates read, counts only what was handed back.  False where there is no such call (Windows, macOS, musl: their
+@@ -110,7 +116,7 @@ struct ConversationKvReuse {
+     // Loop execution mode compatibility key (0 when --loop-adapter is off; prevents cross-mode K/V reuse).
+     uint64_t loop_key = 0;
+ #endif
+-    bool lora = true;   // the LoRA adapter's setting the K/V was computed with
++    uint64_t lora = lora_all;   // the adapters the K/V was computed with (0: none)
+     size_t bytes() const {
+         size_t n = kv.capacity() * sizeof(ConversationKv) + stages.capacity() * sizeof(ConversationKvReuse) +
+                    ids.capacity() * sizeof(int32_t);
+@@ -225,7 +231,7 @@ struct SavedConversation {
+ #ifdef STRATA_WITH_LOOP
+     uint64_t loop_key = 0; // looped adapter execution mode key (0 = stock, 1 = T=1 bypass, >=2 = looped config hash)
+ #endif
+-    bool lora = true;   // the LoRA adapter's setting (--lora; true when none is loaded)
++    uint64_t lora = lora_all;   // the adapters the K/V was computed with (0: none; lora_all: every loaded file)
+     // with a layer split, the later stages' own images, one per stage, in stage order
+     std::vector<SavedConversation> stage_images;
+     // STRATA_PARK_ASYNC: set while a background copy fills this image's K/V; its deleter waits for that copy, and as
+@@ -345,9 +351,9 @@ public:
+     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
+ #ifdef STRATA_WITH_LOOP
+                 std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {},
+-                uint64_t loop_key = 0, bool lora = true) {
++                uint64_t loop_key = 0, uint64_t lora = lora_all) {
+ #else
+-                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {}, bool lora = true) {
++                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {}, uint64_t lora = lora_all) {
+ #endif
+         reuse_ = {};
+ #ifdef STRATA_WITH_LOOP
+@@ -370,9 +376,9 @@ public:
+     // main session wrote the RESTORED conversation's K/V into the new one's image (#1503, a cross-conversation leak).
+     template<class Token>
+ #ifdef STRATA_WITH_LOOP
+-    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0, bool lora = true) {
++    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0, uint64_t lora = lora_all) {
+ #else
+-    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, bool lora = true) {
++    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, uint64_t lora = lora_all) {
+ #endif
+         ConversationKvReuse r = std::exchange(reuse_, {});
+ #ifdef STRATA_WITH_LOOP
+@@ -392,10 +398,10 @@ public:
+     // take_reuse_for can use a positive prefix exactly when the first tokens match.
+     template<class Token>
+ #ifdef STRATA_WITH_LOOP
+-    bool has_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0, bool lora = true) const {
++    bool has_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0, uint64_t lora = lora_all) const {
+         return retained_tokens() > 0 && reuse_.loop_key == loop_key && reuse_.lora == lora && !reuse_.ids.empty() && !live.empty() &&
+ #else
+-    bool has_reuse_for(const std::vector<Token>& live, bool lora = true) const {
++    bool has_reuse_for(const std::vector<Token>& live, uint64_t lora = lora_all) const {
+         return retained_tokens() > 0 && reuse_.lora == lora && !reuse_.ids.empty() && !live.empty() &&
+ #endif
+                (int64_t) reuse_.ids.front() == (int64_t) live.front();
+@@ -408,10 +414,10 @@ public:
+     template<class Token>
+ #ifdef STRATA_WITH_LOOP
+     Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
+-               uint64_t loop_key = 0, bool lora = true) const {
++               uint64_t loop_key = 0, uint64_t lora = lora_all) const {
+ #else
+     Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
+-               bool lora = true) const {
++               uint64_t lora = lora_all) const {
+ #endif
+         Match best;
+         // Ties prefer the most recently parked branch. The caller prefers its
+@@ -438,9 +444,9 @@ public:
+     template<class Token>
+ #ifdef STRATA_WITH_LOOP
+     bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec,
+-               uint64_t loop_key = 0, bool lora = true) const {
++               uint64_t loop_key = 0, uint64_t lora = lora_all) const {
+ #else
+-    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec, bool lora = true) const {
++    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec, uint64_t lora = lora_all) const {
+ #endif
+         for (const auto& e : entries_) {
+ #ifdef STRATA_WITH_LOOP
+@@ -607,9 +613,9 @@ public:
+     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+ #ifdef STRATA_WITH_LOOP
+-                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0, bool lora = true) {
++                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0, uint64_t lora = lora_all) {
+ #else
+-                           std::vector<size_t>* dropped_tokens = nullptr, bool lora = true) {
++                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t lora = lora_all) {
+ #endif
+         auto held = [&](const ConversationCheckpoint& c) {
+             if (c.ids == ids && c.imgs == images) return true;
+@@ -649,9 +655,9 @@ public:
+     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+ #ifdef STRATA_WITH_LOOP
+                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+-                           uint64_t loop_key = 0, bool lora = true) const {
++                           uint64_t loop_key = 0, uint64_t lora = lora_all) const {
+ #else
+-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, bool lora = true) const {
++                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, uint64_t lora = lora_all) const {
+ #endif
+         auto held = [&](const ConversationCheckpoint& c) {
+             if (c.ids == ids && c.imgs == images) return true;
+@@ -684,9 +690,9 @@ public:
+     size_t parked_prefix_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+ #ifdef STRATA_WITH_LOOP
+                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+-                                uint64_t loop_key = 0, bool lora = true) const {
++                                uint64_t loop_key = 0, uint64_t lora = lora_all) const {
+ #else
+-                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, bool lora = true) const {
++                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, uint64_t lora = lora_all) const {
+ #endif
+         size_t longest = 0;
+         for (const auto& e : entries_) {
+diff --git a/engine/include/strata/core/conversation_file.hpp b/engine/include/strata/core/conversation_file.hpp
+index dac5afb42..b85b79775 100644
+--- a/engine/include/strata/core/conversation_file.hpp
++++ b/engine/include/strata/core/conversation_file.hpp
+@@ -78,7 +78,8 @@ struct SessionConfig {
+     // the control vectors as loaded: a digest of the tables the engine uploaded (every file's content x its exact
+     // scale, summed), the mode, the layer range and the direction; 0 when none is loaded
+     uint64_t cvec = 0;
+-    // the LoRA adapter as loaded (--lora): a digest of its tables and scales; 0 when none is loaded
++    // the LoRA adapters as loaded (--lora): the digest of the merged tables and scales for every file, a mixed value for
++    // a request's partial selection of them (generate.cpp, lora_digest_for); 0 when none is loaded
+     uint64_t lora = 0;
+     // the arithmetic switches that change the computed state (name, value), in a fixed order
+     std::vector<std::pair<std::string, int64_t>> switches;
+diff --git a/engine/include/strata/core/conversation_snapshot.hpp b/engine/include/strata/core/conversation_snapshot.hpp
+index cbafa9b27..07b590140 100644
+--- a/engine/include/strata/core/conversation_snapshot.hpp
++++ b/engine/include/strata/core/conversation_snapshot.hpp
+@@ -124,7 +124,7 @@ struct ConversationView {
+ #ifdef STRATA_WITH_LOOP
+     uint64_t loop_key = 0;
+ #endif
+-    bool lora = true;
++    uint64_t lora = lora_all;
+ };
+ bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& session,
+                                  const ModelGeometry& g, const QsaState& draft, size_t& bytes, std::string& error);
+diff --git a/engine/include/strata/core/conversation_spill.hpp b/engine/include/strata/core/conversation_spill.hpp
+index 14ebc2250..04f15febb 100644
+--- a/engine/include/strata/core/conversation_spill.hpp
++++ b/engine/include/strata/core/conversation_spill.hpp
+@@ -279,7 +279,7 @@ public:
+ #ifdef STRATA_WITH_LOOP
+         uint64_t loop_key = 0;
+ #endif
+-        bool lora = true;   // the LoRA adapter's setting the image was made under (kept here so best() skips other settings before any read)
++        uint64_t lora = lora_all;   // the adapters the image was made under (kept here so best() skips other settings before any read)
+         uint64_t used = 0;                               // last use (written, matched-and-read): the least recently used goes first
+         ConversationCheckpoint live;                     // ids and images only
+         std::vector<ConversationCheckpoint> checkpoints;   // ids and images only
+@@ -380,10 +380,10 @@ public:
+     template <class Token>
+ #ifdef STRATA_WITH_LOOP
+     ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
+-                                  bool cvec, uint64_t loop_key = 0, bool lora = true) const {
++                                  bool cvec, uint64_t loop_key = 0, uint64_t lora = lora_all) const {
+ #else
+     ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
+-                                bool lora = true) const {
++                                uint64_t lora = lora_all) const {
+ #endif
+         std::lock_guard<std::mutex> lk(mu_);
+         ConversationCache::Match m;
+@@ -460,9 +460,9 @@ public:
+     /// token counts of the deleted entries.
+ #ifdef STRATA_WITH_LOOP
+     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
+-                                        bool cvec, uint64_t loop_key = 0, bool lora = true) {
++                                        bool cvec, uint64_t loop_key = 0, uint64_t lora = lora_all) {
+ #else
+-    std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec, bool lora = true) {
++    std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec, uint64_t lora = lora_all) {
+ #endif
+         SavedConversation image_live;   // (tokens and pictures only)
+         image_live.live.ids = ids;
+@@ -541,7 +541,7 @@ private:
+         std::string b = "SPM1";
+ #endif
+         put_pod(b, id.model); put_pod(b, id.config);
+-        put_pod(b, (uint8_t) ((e.cvec ? 1 : 0) | (e.lora ? 0 : 2)));   // bit 1: LoRA off
++        put_pod(b, (uint8_t) ((e.cvec ? 1 : 0) | (e.lora != 0 ? 0 : 2)));   // bit 1: the adapter selection is empty (the selection itself is not in the index)
+ #ifdef STRATA_WITH_LOOP
+         if (e.loop_key != 0) put_pod(b, e.loop_key);
+ #endif
+@@ -623,7 +623,7 @@ private:
+                     const uint64_t model = r.pod<uint64_t>(), config = r.pod<uint64_t>();
+                     const uint8_t flags = r.pod<uint8_t>();
+                     f.e.cvec = (flags & 1) != 0;
+-                    f.e.lora = (flags & 2) == 0;
++                    f.e.lora = (flags & 2) == 0 ? lora_all : 0;   // one bit: a file written under a partial selection reads back as every adapter
+ #ifdef STRATA_WITH_LOOP
+                     f.e.loop_key = is_v2 ? r.pod<uint64_t>() : 0;
+ #endif
+@@ -682,10 +682,10 @@ template <class Token>
+ std::pair<int64_t, bool> conversation_image_prefix(const SavedConversation& s, const std::vector<Token>& prompt,
+ #ifdef STRATA_WITH_LOOP
+                                                    const std::vector<ConversationImageKey>& images, bool cvec,
+-                                                   uint64_t loop_key = 0, bool lora = true) {
++                                                   uint64_t loop_key = 0, uint64_t lora = lora_all) {
+ #else
+                                                    const std::vector<ConversationImageKey>& images, bool cvec,
+-                                                   bool lora = true) {
++                                                   uint64_t lora = lora_all) {
+ #endif
+     std::pair<int64_t, bool> m{0, false};
+ #ifdef STRATA_WITH_LOOP
+diff --git a/engine/include/strata/kernels/lora.hpp b/engine/include/strata/kernels/lora.hpp
+index 7b3314924..96bd2ad15 100644
+--- a/engine/include/strata/kernels/lora.hpp
++++ b/engine/include/strata/kernels/lora.hpp
+@@ -20,7 +20,10 @@
+ // device that runs the layer (tens of MB), the products are fp32.  Off unless an adapter is loaded; a loaded
+ // one is switched per request through a device flag, so the captured graphs are the same either way.  With
+ // the flag off the projection's output is untouched: the result is bit-identical to the engine without an
+-// adapter.  The MTP draft layer never has one (it drafts; the verified tokens are the adapted model's).
++// adapter.  Several files may be installed at once and selected per request (`LoraRange` / `lora_replace`):
++// the tables always hold the union, and a selection zeroes the blocks of the files it leaves out, so a partially
++// selected set costs the same kernels as the full one and differs only in their contents.  The MTP draft layer
++// never has one (it drafts; the verified tokens are the adapted model's).
+ #pragma once
+ 
+ #include <array>
+@@ -78,13 +81,28 @@ struct Lora {
+     }
+ };
+ 
++/// One file's block inside the summed tables: `rank` consecutive rows of A and of the transposed B, starting at
++/// `off` of the rank axis, for one (layer, projection). A per-request selection zeroes the blocks of the files it
++/// leaves out, which changes no rank and no address.
++struct LoraRange {
++    int32_t layer = 0, proj = 0;
++    int64_t off = 0, rank = 0;
++};
++
+ /// The loaded adapter (empty until `lora_upload`).
+ const Lora& lora();
+ 
+ /// Upload the adapter built by the loader (`layers[l][p]`, one entry per layer and projection; rank 0 = none
+-/// there).  Starts ON.  Once, before any graph is captured (the graphs hold the tables' addresses).
++/// there).  Starts ON.  Once, before any graph is captured (the graphs hold the tables' addresses).  This is the
++/// union of every configured file, so the coverage and the per-slot ranks never change afterwards.
+ bool lora_upload(const std::vector<std::array<LoraLayerHost, kLoraProjs>>& layers, std::string& err);
+ 
++/// Rewrite the CONTENTS of the installed tables: every range in `zero` becomes zero, everything else is restored
++/// from what `lora_upload` installed.  Coverage, ranks and addresses stay as they are, because the captured
++/// graphs hold all three; a selection that would need a different shape has to be an install, not a switch.
++/// Synchronizes every device that carries the adapter, like `lora_set_enabled` does.
++bool lora_replace(const std::vector<LoraRange>& zero, std::string& err);
++
+ /// A layer split: put the loaded adapter's tables on the CURRENT device too (lora_apply uses the tables of the
+ /// device it runs on).  No-op without an adapter or when this device has them already.
+ bool lora_replicate(std::string& err);
+diff --git a/engine/src/core/conversation_file.cpp b/engine/src/core/conversation_file.cpp
+index 8e12ee284..2c135bed6 100644
+--- a/engine/src/core/conversation_file.cpp
++++ b/engine/src/core/conversation_file.cpp
+@@ -688,7 +688,9 @@ void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
+ 
+ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr) {
+     for (int64_t g : s.geometry) o.i64(g);
+-    o.i64(s.layer_lo); o.i64(s.layer_hi); o.u64((s.cvec ? 1 : 0) | (s.lora ? 0 : 2));   // bit 1: the LoRA adapter off (0 in older files)
++    // bit 1: the adapter selection is empty (0 in older files).  One bit, not the selection: a file reads back as every
++    // installed adapter, and the config fingerprint (which does carry a partial selection) refuses the ones that differ.
++    o.i64(s.layer_lo); o.i64(s.layer_hi); o.u64((s.cvec ? 1 : 0) | (s.lora != 0 ? 0 : 2));
+     put_checkpoint(o, s.live);
+     o.u64(s.checkpoints.size());
+     for (const auto& c : s.checkpoints) put_checkpoint(o, c);
+@@ -783,7 +785,7 @@ bool get_payload(In& in, SavedConversation& s) {
+         return in.fail("saved with another layer range than this runtime's");
+     if (cvec > 3) return in.fail("invalid cvec flag");
+     s.cvec = (cvec & 1) != 0;
+-    s.lora = (cvec & 2) == 0;
++    s.lora = (cvec & 2) == 0 ? lora_all : 0;
+     if (!get_checkpoint(in, s.live)) return false;
+     uint64_t n = 0;
+     // a checkpoint is at least 8 counts + used = 72 bytes; a K/V layer at least 7 + 5 = 96
+diff --git a/engine/src/kernels/cuda/lora.cu b/engine/src/kernels/cuda/lora.cu
+index b9a9554e9..a55be700a 100644
+--- a/engine/src/kernels/cuda/lora.cu
++++ b/engine/src/kernels/cuda/lora.cu
+@@ -43,6 +43,9 @@ struct DevTables {
+ DevTables g_dev[kDevices];
+ struct LayerHost { int64_t rank = 0, n_in = 0, n_out = 0; std::vector<float> a, bt; };
+ std::vector<LayerHost> g_host;
++// what `lora_upload` installed, unmasked: every switch rebuilds from this, so selecting a subset twice in a row
++// restores the union instead of stacking the previous masking
++std::vector<LayerHost> g_union;
+ std::mutex g_scratch_mu;
+ 
+ int cur_device() {
+@@ -376,6 +379,7 @@ bool lora_upload(const std::vector<std::array<LoraLayerHost, kLoraProjs>>& layer
+     if (l.rank_max == 0) { err = "lora: the adapter covers no layer"; g_host.clear(); return false; }
+     g_on_host = true;
+     if (!upload_here(err)) { g_host.clear(); return false; }
++    g_union = g_host;
+     l.loaded = true;
+     g_lora = l;
+     return true;
+@@ -400,6 +404,53 @@ void lora_set_enabled(bool on) {
+ 
+ bool lora_enabled() { return g_lora.loaded && g_on_host; }
+ 
++bool lora_replace(const std::vector<LoraRange>& zero, std::string& err) {
++    if (!g_lora.loaded) { err = "lora: no adapter is loaded"; return false; }
++    if (zero.empty()) return true;   // the full set: the tables already hold it
++    std::vector<LayerHost> masked = g_union;
++    for (const LoraRange& z : zero) {
++        const int64_t i = (int64_t) z.layer * kLoraProjs + z.proj;
++        if (z.layer < 0 || z.proj < 0 || z.proj >= kLoraProjs || (size_t) i >= masked.size()) {
++            err = "lora: selection names layer " + std::to_string(z.layer) + " projection " + std::to_string(z.proj) +
++                  ", which this model does not carry";
++            return false;
++        }
++        LayerHost& h = masked[(size_t) i];
++        if (h.rank == 0 || z.off < 0 || z.rank <= 0 || z.off + z.rank > h.rank) {
++            err = "lora: selection range [" + std::to_string(z.off) + ", " + std::to_string(z.off + z.rank) +
++                  ") is outside layer " + std::to_string(z.layer) + " projection " + std::to_string(z.proj) +
++                  " (rank " + std::to_string(h.rank) + ")";
++            return false;
++        }
++        std::fill(h.a.begin() + (size_t) (z.off * h.n_in), h.a.begin() + (size_t) ((z.off + z.rank) * h.n_in), 0.0f);
++        std::fill(h.bt.begin() + (size_t) (z.off * h.n_out), h.bt.begin() + (size_t) ((z.off + z.rank) * h.n_out), 0.0f);
++    }
++    int prev = 0;
++    cudaGetDevice(&prev);
++    bool any = false;
++    for (int d = 0; d < kDevices; ++d) {
++        if (!g_dev[d].ready()) continue;
++        any = true;
++        cudaSetDevice(d);
++        cudaDeviceSynchronize();   // nothing in flight may still read the old contents
++        for (size_t l = 0; l < masked.size(); ++l) {
++            const LayerHost& h = masked[l];
++            if (h.rank == 0) continue;
++            const LayerDev& dev = g_dev[d].layers[l];
++            if (dev.a == nullptr || dev.bt == nullptr ||
++                cudaMemcpy(dev.a, h.a.data(), h.a.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
++                cudaMemcpy(dev.bt, h.bt.data(), h.bt.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
++                cudaSetDevice(prev);
++                err = "lora: rewriting the tables on device " + std::to_string(d) + " failed";
++                return false;
++            }
++        }
++    }
++    cudaSetDevice(prev);
++    if (!any) { err = "lora: no device carries the adapter"; return false; }
++    return true;
++}
++
+ uint64_t lora_device_bytes(const std::vector<std::array<LoraLayerHost, kLoraProjs>>& layers) {
+     uint64_t b = sizeof(int);
+     for (const auto& l : layers)
+diff --git a/engine/src/kernels/lora_parity.cpp b/engine/src/kernels/lora_parity.cpp
+index fed615bac..fccb40ea9 100644
+--- a/engine/src/kernels/lora_parity.cpp
++++ b/engine/src/kernels/lora_parity.cpp
+@@ -5,6 +5,9 @@
+ //      the device); switched on again, the same graph adds the adapter again.
+ //   4. a (layer, projection) without an adapter is untouched; a captured call of more than kLoraCaptureTokens
+ //      tokens throws.  The per-projection coverage: layers are adapted on different `LoraProj` slots.
++//   5. rank > 64 and two files stacked in one (layer, projection).
++//   6. a per-request selection: masking one file's rank block takes exactly its contribution away, masking every
++//      block is bitwise the run without an adapter, and an empty mask restores the union bit for bit.
+ 
+ #include "strata/kernels/lora.hpp"
+ #include "strata/kernels/f16_bits.hpp"
+@@ -314,6 +317,54 @@ int main() {
+         }
+     }
+ 
++    std::printf("6. per-request selection: masking one file's block\n");
++    {
++        // The stacked (layer, projection) is two files' worth of rows, one rank block each: file 1 in [0, R1), file 2 in
++        // [R1, R1 + R2).  This is what a serve request does: the union stays installed, and the blocks of the files it
++        // leaves out are zeroed, so fmaf(0, h, acc) = acc contributes exactly nothing.
++        const k::LoraRange file1{(int32_t) kStackedLayer, (int) k::LoraProj::v, 0, R1};
++        const k::LoraRange file2{(int32_t) kStackedLayer, (int) k::LoraProj::v, R1, R2};
++        auto run = [&](const char* what) {
++            up(dy, y0);
++            k::lora_apply(kStackedLayer, k::LoraProj::v, dx, LDX, 8, dy, LDY, nullptr);
++            ck(cudaDeviceSynchronize(), what);
++            return down(dy, y0.size());
++        };
++        const std::vector<float> both = run("apply union");
++        if (!k::lora_replace({file2}, err)) { std::fprintf(stderr, "lora_replace: %s\n", err.c_str()); return 2; }
++        const std::vector<float> only1 = run("apply file 1 only");
++        // ... which is a plain run with file 1 alone, as the double-precision reference has it
++        std::vector<double> only1_ref = y0_rows(8);
++        add_ab(only1_ref, a1, b1, R1, kScale1 * kAlpha1 / (double) R1, 8, false);
++        check(rel_err(only1, only1_ref, 8, NOUT, LDY) < 1e-4, "file 1 alone: within 1e-4 of its double reference");
++        // file 2's own contribution, in double: what the mask must have taken away, and nothing else
++        std::vector<double> file2_ref((size_t) (8 * NOUT), 0.0);
++        add_ab(file2_ref, a2, b2, R2, kScale2 * kAlpha2 / (double) R2, 8, false);
++        double worst = 0.0, mag = 0.0;
++        for (int64_t t = 0; t < 8; ++t)
++            for (int64_t o = 0; o < NOUT; ++o) {
++                const double d = file2_ref[(size_t) (t * NOUT + o)];
++                worst = std::max(worst, std::fabs((double) (both[(size_t) (t * LDY + o)] - only1[(size_t) (t * LDY + o)]) - d));
++                mag = std::max(mag, std::fabs(d));
++            }
++        char what[128];
++        std::snprintf(what, sizeof what, "file 2's block masked: the union differs by its contribution (|d| %.2e of %.2e)",
++                      worst, mag);
++        check(mag > 0.0 && worst < 1e-4 * std::max(1.0, mag), what);
++        // both files masked: the projection writes exactly what a build without an adapter writes
++        if (!k::lora_replace({file1, file2}, err)) { std::fprintf(stderr, "lora_replace: %s\n", err.c_str()); return 2; }
++        check(std::memcmp(run("apply none").data(), y0.data(), y0.size() * sizeof(float)) == 0,
++              "both blocks masked: bitwise the unadapted run");
++        // the full set again (an empty range list means "nothing to zero")
++        if (!k::lora_replace({}, err)) { std::fprintf(stderr, "lora_replace: %s\n", err.c_str()); return 2; }
++        check(std::memcmp(run("apply union again").data(), both.data(), both.size() * sizeof(float)) == 0,
++              "no range masked: bitwise the union again");
++        check(!k::lora_replace({k::LoraRange{(int32_t) kUnadaptedLayer, (int) k::LoraProj::out, 0, 1}}, err),
++              "a range on a (layer, projection) without an adapter is refused");
++        check(!k::lora_replace({k::LoraRange{(int32_t) kStackedLayer, (int) k::LoraProj::v, R1, R2 + 1}}, err),
++              "a range past the installed rank is refused");
++    }
++
+     (void) cudaGraphExecDestroy(exec);
+     (void) cudaGraphDestroy(graph);
+     (void) cudaStreamDestroy(s);
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 5d552fb1f..ec285e756 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1261,8 +1261,11 @@ struct Options {
+     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
+ #endif
+     /// LoRA adapters on the mixers' projections (strata/kernels/lora.hpp), llama.cpp's `--lora FILE` /
+-    /// `--lora-scaled FILE:SCALE` adapter GGUFs, summed.  None by default; --serve switches them per request.
++    /// `--lora-scaled FILE:SCALE` adapter GGUFs, summed.  None by default; --serve selects among them per request.
+     std::vector<std::pair<std::string, float>> lora_files;
++    /// A tag per `lora_files` entry, in the same order: what `--lora-tag TAG` and a request's `lora=` use to name the
++    /// file.  `--lora-tag` applies to the file it follows; the default is the file's basename.
++    std::vector<std::string> lora_tags;
+ };
+ 
+ void usage() {
+@@ -1456,7 +1459,8 @@ void usage() {
+ #endif
+                  "  --lora FILE / --lora-scaled FILE:SCALE[,...]  a LoRA adapter GGUF (llama.cpp's format) on the\n"
+                  "                       ssm_out (GDN) / attn_output, attn_q, attn_k, attn_v (QSA) projections.  --serve:\n"
+-                 "                       requests switch it (lora=0|1)\n"
++                 "                       requests pick adapters (lora=all|none|TAG[,TAG]); at up to 64 files\n"
++                 "  --lora-tag TAG       the tag of the --lora / --lora-scaled file before it (default: its basename)\n"
+                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
+                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
+                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
+@@ -3016,14 +3020,62 @@ static bool pcie_auto_split_ok() {
+ #endif
+ }
+ 
++// Where each loaded --lora file's rows sit in the tables `lora_upload` installed, by tag.  A request's `lora=` is
++// resolved against these and `lora_replace` zeroes the blocks of the files it leaves out, so the tables always hold the
++// union.  Written once by `load_lora_adapters`, before the first graph is captured, read by the serve loop.
++struct LoraFileRanges {
++    std::string tag;
++    std::vector<strata::kernels::LoraRange> ranges;
++};
++static std::vector<LoraFileRanges> g_lora_files;
++
++// A selection the way a request names it, for a log or an error line: "none", "all", or the tags it names (a bit whose
++// file is gone shows as its index, which cannot happen while the mask comes from `lora_all`).
++static std::string lora_selection_text(uint64_t mask) {
++    if (mask == 0) return "none";
++    if (mask == strata::core::lora_all) return "all";
++    std::string out;
++    for (size_t i = 0; i < g_lora_files.size(); ++i)
++        if ((mask & (1ull << i)) != 0) out += (out.empty() ? "" : ",") + g_lora_files[i].tag;
++    return out;
++}
++
+ // --lora / --lora-scaled: llama.cpp's `llama_adapter_lora_init` for the projections the engine adapts (every
+ // file's `blk.<l>.{ssm_out,attn_q,attn_k,attn_v,attn_output}.weight.lora_{a,b}`, B times scale * alpha / rank,
+ // several files' ranks stacked per layer AND per projection), into the tables `lora_upload` takes.  A tensor the
+ // engine does not adapt is an error: running part of an adapter would give neither model.  `summary` is what INFO
+-// reports; `digest` identifies the uploaded tables.
++// reports; `digest` identifies the uploaded tables.  Each file keeps its tag and the rank block it took in every
++// (layer, projection), for the requests that select among them (`g_lora_files`); the last file's bits are
++// `strata::core::lora_all`.
+ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g, std::string& summary, uint64_t& digest,
+                         std::string& err) {
+     const int64_t L = g.n_layers, N = g.n_embd;
++    // a request's selection is a 64-bit set of files, and it speaks tags: both are decided here, before anything is read
++    if (o.lora_files.size() > 64) {
++        err = "--lora: at most 64 adapters can be loaded (a request selects them as a 64-bit set), " +
++              std::to_string(o.lora_files.size()) + " given";
++        return false;
++    }
++    if (o.lora_tags.size() != o.lora_files.size()) {
++        err = "--lora-tag: something built these options without one tag per file";
++        return false;
++    }
++    for (size_t i = 0; i < o.lora_files.size(); ++i) {
++        const std::string& tag = o.lora_tags[i];
++        // A comma or one of the selector words would make the tag unusable in `lora=`: reject it where the file is named
++        if (tag.empty() || tag.find(',') != std::string::npos || tag == "all" || tag == "none" || tag == "true" ||
++            tag == "false" || tag == "on" || tag == "off" || tag == "0" || tag == "1") {
++            err = "--lora-tag '" + tag + "' (" + o.lora_files[i].first + ") is not a usable tag: a request selects with " +
++                  "lora=all|none|TAG[,TAG]";
++            return false;
++        }
++        for (size_t j = i + 1; j < o.lora_files.size(); ++j)
++            if (o.lora_tags[j] == tag) {
++                err = "--lora-tag " + tag + " names two files (" + o.lora_files[i].first + ", " + o.lora_files[j].first +
++                      "); a request selects by tag, so each tag must be one file";
++                return false;
++            }
++    }
+     std::vector<std::array<strata::kernels::LoraLayerHost, strata::kernels::kLoraProjs>> layers((size_t) L);
+     auto f32_of = [&](const strata::GgufFile& f, const strata::TensorInfo& t, std::vector<float>& out) -> bool {
+         const uint8_t* p = f.tensor_data(t);
+@@ -3042,7 +3094,12 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g,
+         }
+         return true;
+     };
+-    for (const auto& [path, scale] : o.lora_files) {
++    std::vector<LoraFileRanges> files;   // one per --lora file: its tag and the rank block it took in each covered pair
++    for (size_t fi = 0; fi < o.lora_files.size(); ++fi) {
++        const std::string& path = o.lora_files[fi].first;
++        const float scale = o.lora_files[fi].second;
++        LoraFileRanges file;
++        file.tag = o.lora_tags[fi];
+         try {
+             strata::GgufFile f(path);
+             const strata::MetaValue* type = f.get("general.type");
+@@ -3113,15 +3170,18 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g,
+                 if (!f32_of(f, ta, a) || !f32_of(f, tb, b)) { err = path + ": " + err; return false; }
+                 const float s = (float) (alpha != 0.0 ? scale * alpha / (double) r : scale);
+                 strata::kernels::LoraLayerHost& h = layers[(size_t) l][(size_t) slot];
++                const int64_t off = h.rank;   // this file's rows start where the sum so far ends
+                 if (!h.stack(n_in, n_out, r, s, a, b)) {
+                     err = base + ": the summed rank is above " + std::to_string((long long) strata::kernels::kLoraMaxRank);
+                     return false;
+                 }
++                file.ranges.push_back({(int32_t) l, slot, off, r});
+             }
+         } catch (const std::exception& e) {
+             err = e.what();
+             return false;
+         }
++        files.push_back(std::move(file));
+     }
+     int covered = 0;
+     for (const auto& l : layers)
+@@ -3142,8 +3202,18 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g,
+     const uint64_t bytes = strata::kernels::lora_device_bytes(layers);
+     if (!strata::kernels::lora_upload(layers, err)) return false;
+     summary = std::to_string(covered);
+-    std::fprintf(stderr, "strata generate: LoRA: %zu file%s, %d projections adapted, %.1f MiB per device\n",
+-                 o.lora_files.size(), o.lora_files.size() == 1 ? "" : "s", covered, (double) bytes / (1024.0 * 1024.0));
++    std::string tag_list;   // "(pi,p3)": the names a request or the cluster selects with
++    uint64_t mask = 0;
++    for (size_t i = 0; i < files.size(); ++i) {
++        tag_list += (i == 0 ? "" : ",") + files[i].tag;
++        mask |= 1ull << i;
++    }
++    g_lora_files = std::move(files);
++    strata::core::lora_all = mask;   // what a request that names no selection runs under, and what a saved image's
++                                     // "adapters applied" bit means when it is read back (conversation_cache.hpp)
++    std::fprintf(stderr, "strata generate: LoRA: %zu file%s, %d projections adapted, %.1f MiB per device (%s)\n",
++                 o.lora_files.size(), o.lora_files.size() == 1 ? "" : "s", covered, (double) bytes / (1024.0 * 1024.0),
++                 tag_list.c_str());
+     return true;
+ }
+ 
+@@ -3961,6 +4031,12 @@ void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<in
+ // with STRATA_LOGITS_DUMP the same logits byte for byte (RTX A6000, IQ3_S pack, MTP spec 4, default cache; decode about 3% slower than the default flags).
+ static bool g_deterministic = false;
+ 
++// --lora-tag's default: the file's basename, which is what a request and the cluster speak when no tag is given
++static std::string lora_tag_default(const std::string& path) {
++    const size_t cut = path.find_last_of("/\\");
++    return cut == std::string::npos ? path : path.substr(cut + 1);
++}
++
+ #if defined(STRATA_USE_HIP) && defined(_WIN32)
+ static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
+ #else
+@@ -4549,7 +4625,22 @@ int main(int argc, char** argv) {
+                 o.cvec_files.push_back({item.substr(0, colon), sc});
+             }
+         }
+-        else if (a == "--lora") o.lora_files.push_back({next("--lora"), 1.0f});
++        else if (a == "--lora") {
++            const std::string path = next("--lora");
++            o.lora_files.push_back({path, 1.0f});
++            o.lora_tags.push_back(lora_tag_default(path));
++        }
++        else if (a == "--lora-tag") {
++            if (o.lora_tags.empty()) {
++                std::fprintf(stderr, "--lora-tag: give the --lora / --lora-scaled file it names first\n");
++                return 2;
++            }
++            o.lora_tags.back() = next("--lora-tag");
++            if (o.lora_tags.back().empty()) {
++                std::fprintf(stderr, "--lora-tag: the tag cannot be empty\n");
++                return 2;
++            }
++        }
+         else if (a == "--lora-scaled") {
+             // FILE:SCALE, comma-separated; the LAST colon splits (as --control-vector-scaled)
+             std::stringstream list(next("--lora-scaled"));
+@@ -4563,6 +4654,7 @@ int main(int argc, char** argv) {
+                     return 2;
+                 }
+                 o.lora_files.push_back({item.substr(0, colon), sc});
++                o.lora_tags.push_back(lora_tag_default(item.substr(0, colon)));
+             }
+         }
+         else if (a == "--control-vector-layer-range") {
+@@ -15207,7 +15299,8 @@ int main(int argc, char** argv) {
+             strata::kernels::loop_adapter().num_passes, strata::kernels::loop_adapter().cd_omega,
+             strata::kernels::loop_adapter().cd_thinking);   // looped execution mode the live session and checkpoints were read with
+ #endif
+-        bool lora_cached = true;   // the same for the LoRA adapter
++        uint64_t lora_cached = strata::core::lora_all;   // the adapters the live session and the checkpoints were read with
++        uint64_t lora_applied = strata::core::lora_all;  // the adapters the device tables hold (lora_replace put them there)
+         // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
+         // (the snapshots accept a null draft)
+         // #3493: no --conversation-cache-mib given: size the cache for agent use from the RAM that is free now that the model is
+@@ -15324,10 +15417,36 @@ int main(int argc, char** argv) {
+         // Disk sessions: what a session file is bound to.  The model fingerprint samples every model input this
+         // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
+         // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
+-        // K/V format and the arithmetic switches.  Sampling, seeds, draft tuning and the expert tier are not in it.
+-        std::optional<uint64_t> model_fp, config_fp;
++        // adapter selection, the K/V format and the arithmetic switches.  Sampling, seeds, draft tuning and the expert
++        // tier are not in it.
++        std::optional<uint64_t> model_fp;
++        std::optional<strata::core::SessionConfig> session_cfg;   // built once; `lora` is set from the selection asked for
++        // The adapter part of the config fingerprint: the merged tables' digest for the full set, so the session files
++        // written before there was a selection keep loading, and a mixed value for any other selection, so a session
++        // saved under a partial one is refused by the identity check instead of being reused as if it held every adapter.
++        auto lora_digest_for = [&](uint64_t mask) -> uint64_t {
++            if (lora_digest == 0 || mask == strata::core::lora_all) return lora_digest;
++            strata::core::SessionIdentityBuilder b(0x4c4f5241ull);   // "LORA"
++            b.u64("union", lora_digest);
++            b.u64("selection", mask);
++            const uint64_t d = b.digest();
++            return d != 0 ? d : 1;   // 0 means "none loaded"
++        };
++        // The identity for an adapter selection, off the memoized config (no model sample, no progress call): what a
++        // session or spill file is bound to, and what reading it back checks.  Safe off the serve thread (both members
++        // are filled before anything is written, and never again).
++        auto session_identity_for = [&](uint64_t lora_mask) {
++            strata::core::SessionFileIdentity id;
++            id.model = model_fp ? *model_fp : 0;
++            if (session_cfg) {
++                strata::core::SessionConfig c = *session_cfg;
++                c.lora = lora_digest_for(lora_mask);
++                id.config = strata::core::session_config_fingerprint(c);
++            }
++            return id;
++        };
+         auto session_identity = [&](strata::core::SessionFileIdentity& id, std::string& e,
+-                                    const std::function<void()>& next_file) -> bool {
++                                    const std::function<void()>& next_file, uint64_t lora_mask) -> bool {
+             if (!model_fp) {
+                 // what the loaders actually resolved: the CLI inputs, the pack's files and - from the expert source
+                 // itself - every file its experts were read from (native_experts.txt can name GGUFs per layer/role)
+@@ -15360,7 +15479,7 @@ int main(int argc, char** argv) {
+                     return false;
+                 model_fp = fp;
+             }
+-            if (!config_fp) {
++            if (!session_cfg) {
+                 strata::core::SessionConfig c;
+                 c.engine_version = STRATA_VERSION;
+ #if defined(STRATA_USE_HIP)
+@@ -15378,7 +15497,6 @@ int main(int argc, char** argv) {
+                           rope_cfg.orig_ctx, rope_cfg.ext_factor, rope_cfg.attn_factor, rope_cfg.beta_fast,
+                           rope_cfg.beta_slow};
+                 c.cvec = cvec_digest;
+-                c.lora = lora_digest;
+                 c.switches = {
+                     {"no_ple", o.no_ple}, {"native_bf16", o.native_bf16}, {"native_bf16_extra", o.native_bf16_extra},
+                     {"native_ple_key", o.native_ple_key}, {"native_moe_combine", o.native_moe_combine},
+@@ -15399,10 +15517,9 @@ int main(int argc, char** argv) {
+                     c.switches.push_back({"loop_core_end", lad.core_end});
+                 }
+ #endif
+-                config_fp = strata::core::session_config_fingerprint(c);
++                session_cfg = std::move(c);
+             }
+-            id.model = *model_fp;
+-            id.config = *config_fp;
++            id = session_identity_for(lora_mask);
+             return true;
+         };
+         // The conversation cache's SSD tier (P2 of the cache admission design; conversation_spill.hpp).  A parked conversation the
+@@ -15445,7 +15562,7 @@ int main(int argc, char** argv) {
+                 try {
+                     std::string e;
+                     strata::core::SessionFileIdentity id;
+-                    if (session_identity(id, e, {})) { persist_id = id; spill_id = id; }
++                    if (session_identity(id, e, {}, strata::core::lora_all)) { persist_id = id; spill_id = id; }
+                     else std::fprintf(stderr, "strata serve: conversation cache: --conversation-spill-persist: the model cannot be fingerprinted (%s); "
+                                               "a folder of this process is used\n", e.c_str());
+                 } catch (...) {}
+@@ -15484,7 +15601,7 @@ int main(int argc, char** argv) {
+                 try {
+                     std::string e;
+                     strata::core::SessionFileIdentity id;
+-                    if (!session_identity(id, e, {})) {
++                    if (!session_identity(id, e, {}, strata::core::lora_all)) {
+                         std::fprintf(stderr, "strata serve: conversation cache: no SSD tier from now on: the model cannot be "
+                                              "fingerprinted (%s)\n", e.c_str());
+                         spill.close();
+@@ -15504,7 +15621,9 @@ int main(int argc, char** argv) {
+                 std::string e;
+                 uint64_t serial = 0;
+                 const auto t0 = Clock::now();
+-                const bool ok = spill_id && spill.put(img, *spill_id, e, &serial);
++                // bound to the selection the image was made under: an image that survived a restart under a partial
++                // selection is not adopted as if it held every adapter (the identity carries the mixed digest)
++                const bool ok = spill_id && spill.put(img, session_identity_for(img.lora), e, &serial);
+                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                 if (ok) {
+                     if (const auto en = spill.find(serial)) {
+@@ -15568,7 +15687,7 @@ int main(int argc, char** argv) {
+ #ifdef STRATA_WITH_LOOP
+             uint64_t loop_key;
+ #endif
+-            bool lora;
++            uint64_t lora;                                ///< the adapters the K/V was computed with
+             strata::core::SessionState& session;          ///< stage 0's
+             std::vector<strata::core::SessionState*> stage_sessions;   ///< the later stages', in stage order (stages[k]->dev)
+             const strata::core::QsaState* draft0;         ///< the draft layer's K/V saved with stage 0's image (or none)
+@@ -18448,7 +18567,7 @@ int main(int argc, char** argv) {
+             int64_t co_until_window = 0;    ///< bounded even when a follower is cancelled
+             Clock::time_point co_until_time{};
+             bool cvec = true;              ///< the control vector setting `ids` were read with
+-            bool lora = true;              ///< the LoRA adapter setting `ids` were read with
++            uint64_t lora = strata::core::lora_all;   ///< the adapters `ids` were read with
+             bool img = false;              ///< the conversation has pictures (never reused from the slot)
+             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
+             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
+@@ -20660,7 +20779,7 @@ int main(int argc, char** argv) {
+                 }
+                 strata::core::SessionFileIdentity id;
+                 try {
+-                    if (!session_identity(id, err, [&] { blocking("fingerprint", 2u << 20); })) {
++                    if (!session_identity(id, err, [&] { blocking("fingerprint", 2u << 20); }, lora_cached)) {
+                         refuse(err, strata::core::SessionError::io);
+                         continue;
+                     }
+@@ -20834,7 +20953,8 @@ int main(int argc, char** argv) {
+ #ifdef STRATA_WITH_LOOP
+                     loop_key_cached = image.loop_key;
+ #endif
+-                    lora_cached = image.lora;
++                    // the payload carries one bit ("adapters applied"), and the identity check above already fixed which
++                    // selection that is: `lora_cached` stays it (the bit would read as "every adapter installed")
+                     live_ok = true;
+                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
+                         nan_flush = false;
+@@ -20890,7 +21010,10 @@ int main(int argc, char** argv) {
+             float req_loop_cd_omega = req_la.loaded() ? req_la.cd_omega : 0.0f;
+             bool req_loop_cd_thinking = req_la.loaded() ? req_la.cd_thinking : false;
+ #endif
+-            int req_lora = 1;   // lora=0|1: the loaded LoRA adapter for this request (on when absent)
++            // lora=: which of the loaded adapter files this request runs under.  "" or 1/all/true: every one; 0/none/false:
++            // none; otherwise a comma list of the tags (`--lora-tag`, default the file's basename).  The union stays
++            // installed: a selection only zeroes the blocks of the files it leaves out (strata/kernels/lora.hpp).
++            std::string req_lora;
+             // logprobs=K (0..20): after each "T id" an "LP logprob id:logprob ..." line.
+             // -1 (absent) = no LP lines, so a server that never asks sees today's output.
+             int req_logprobs = -1;
+@@ -20949,7 +21072,7 @@ int main(int argc, char** argv) {
+                     else if (key == "loop_cd_omega") req_loop_cd_omega = fv;
+                     else if (key == "loop_cd_thinking") req_loop_cd_thinking = std::atoi(tok.c_str() + eq + 1) != 0;
+ #endif
+-                    else if (key == "lora") req_lora = std::atoi(tok.c_str() + eq + 1);
++                    else if (key == "lora") req_lora = tok.substr(eq + 1);
+                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
+                     else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
+                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
+@@ -21237,11 +21360,42 @@ int main(int argc, char** argv) {
+             const uint64_t want_loop_key =
+                 strata::kernels::loop_cache_key(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking);
+ #endif
+-            const bool want_lora = strata::kernels::lora().loaded ? req_lora != 0 : true;
+-            // the adapter's flag is one per device: other slots still decoding would switch with it
+-            if (strata::kernels::lora().loaded && want_lora != strata::kernels::lora_enabled() && batch_on()) {
+-                std::printf("ERR lora=%d: not while batch slots decode with lora=%d\n", want_lora ? 1 : 0,
+-                            strata::kernels::lora_enabled() ? 1 : 0);
++            // lora=: the adapter files this request runs under, resolved against the loaded tags.  Absent, 1, all, true,
++            // on: every file; 0, none, false, off: none; otherwise a comma list of tags.  A tag that is not loaded is an
++            // error and no generation: running the request under another selection would answer something it did not ask for.
++            uint64_t want_lora = strata::core::lora_all;
++            if (strata::kernels::lora().loaded && !req_lora.empty() && req_lora != "1" && req_lora != "all" &&
++                req_lora != "true" && req_lora != "on") {
++                if (req_lora == "0" || req_lora == "none" || req_lora == "false" || req_lora == "off") {
++                    want_lora = 0;
++                } else {
++                    uint64_t mask = 0;
++                    std::string unknown;
++                    for (size_t at = 0;;) {
++                        const size_t comma = req_lora.find(',', at);
++                        const std::string tag = req_lora.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
++                        const auto it = std::find_if(g_lora_files.begin(), g_lora_files.end(),
++                                                     [&](const LoraFileRanges& f) { return f.tag == tag; });
++                        if (it == g_lora_files.end()) { if (unknown.empty()) unknown = tag; }
++                        else mask |= 1ull << (size_t) (it - g_lora_files.begin());
++                        if (comma == std::string::npos) break;
++                        at = comma + 1;
++                    }
++                    if (!unknown.empty()) {
++                        std::string loaded;   // the tags this engine answers to
++                        for (const auto& f : g_lora_files) loaded += (loaded.empty() ? "" : " ") + f.tag;
++                        std::printf("ERR lora=%s: unknown adapter '%s' (loaded: %s)\n", req_lora.c_str(), unknown.c_str(),
++                                    loaded.empty() ? "none" : loaded.c_str());
++                        std::fflush(stdout);
++                        continue;
++                    }
++                    want_lora = mask;
++                }
++            }
++            // the tables and the flag are one per device: other slots still decoding would switch under them
++            if (strata::kernels::lora().loaded && want_lora != lora_applied && batch_on()) {
++                std::printf("ERR lora=%s: not while batch slots decode with the adapters of lora=%s\n",
++                            lora_selection_text(want_lora).c_str(), lora_selection_text(lora_applied).c_str());
+                 std::fflush(stdout);
+                 continue;
+             }
+@@ -21552,7 +21706,8 @@ int main(int argc, char** argv) {
+                     }
+                     std::vector<int32_t> held = std::move(sl.ids);
+                     held.resize((size_t) rd_from);
+-                    const bool held_cvec = sl.cvec, held_lora = sl.lora;
++                    const bool held_cvec = sl.cvec;
++                    const uint64_t held_lora = sl.lora;
+                     sl = BSlot{};
+                     sl.pad_bias_free = req_bias.empty();
+                     sl.ids = std::move(held);
+@@ -21699,10 +21854,14 @@ int main(int argc, char** argv) {
+                         };
+                         if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
+                                 (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
+-                            spill.take_serial(sp.serial, *spill_id, limits, image, why))
++                            spill.take_serial(sp.serial, session_identity_for(sp_entry->lora), limits, image, why)) {
++                            // the entry's own selection, not the one bit the file carries (that one reads back as "every
++                            // adapter": the K/V in it was computed under the selection the index matched)
++                            image.lora = sp_entry->lora;
+                             from_ssd = true;
+-                        else
++                        } else {
+                             spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
++                        }
+                     } catch (const std::bad_alloc&) {
+                         why = "not enough RAM to read it";
+                         spill.drop_serial(sp.serial);
+@@ -22221,6 +22380,21 @@ int main(int argc, char** argv) {
+                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                              conversations.size(), conversations.bytes());
+             }
++            // the adapter contents for this selection: the union stays installed, so a selection only zeroes the blocks of
++            // the files it leaves out (coverage, ranks and addresses never move).  Only on a change: it rewrites the tables.
++            if (strata::kernels::lora().loaded && want_lora != lora_applied) {
++                std::vector<strata::kernels::LoraRange> zero;
++                for (size_t i = 0; i < g_lora_files.size(); ++i)
++                    if ((want_lora & (1ull << i)) == 0)
++                        zero.insert(zero.end(), g_lora_files[i].ranges.begin(), g_lora_files[i].ranges.end());
++                std::string lerr;
++                if (!strata::kernels::lora_replace(zero, lerr)) {   // (empty: the full set, nothing to rewrite)
++                    std::printf("ERR lora=%s: %s\n", lora_selection_text(want_lora).c_str(), lerr.c_str());
++                    std::fflush(stdout);
++                    continue;
++                }
++                lora_applied = want_lora;
++            }
+ #ifdef STRATA_WITH_LOOP
+             if (want_cvec != cvec_cached || want_loop_key != loop_key_cached || want_lora != lora_cached) {
+ #else
+@@ -22235,7 +22409,7 @@ int main(int argc, char** argv) {
+                 lora_cached = want_lora;
+             }
+             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
+-            if (strata::kernels::lora().loaded) strata::kernels::lora_set_enabled(want_lora);
++            if (strata::kernels::lora().loaded) strata::kernels::lora_set_enabled(want_lora != 0);
+             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
+             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
+             auto off_path = [&](const ConvCheckpoint& c) {
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 2e556e5a4..275021365 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -902,6 +902,17 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
+         env.pop("STRATA_BATCH_TELEMETRY", None)
+ 
+ 
++def lora_selector(sampling: dict) -> str:
++    """The adapters a request asked for, as the engine reads `lora=`: "all" when it named none (the default is every
++    loaded adapter), "none", or the tag list as sent."""
++    v = (sampling or {}).get("lora")
++    if v is None:
++        return "all"
++    if isinstance(v, bool):
++        return "all" if v else "none"
++    return str(v)
++
++
+ class StrataEngine:
+     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
+     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
+@@ -1770,10 +1781,15 @@ class StrataEngine:
+         started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
+         on = sampling.get("experimental_speed_projection")
+         key = f" cvec={int(on)}" if isinstance(on, bool) else ""
+-        # "lora": false - the LoRA adapter off for this request, when the engine was started with one (--lora;
+-        # an engine without one ignores the key).  Absent = on.
++        # "lora": which of the loaded adapters this request runs under, when the engine was started with any (--lora;
++        # an engine without one ignores the key).  A string is a tag or a comma list of tags ("all", "none"); a bool
++        # keeps its old meaning (true = every loaded adapter).  Absent = every loaded adapter.
+         lora = sampling.get("lora")
+-        return key + (f" lora={int(lora)}" if isinstance(lora, bool) else "")
++        if isinstance(lora, bool):
++            key += f" lora={int(lora)}"
++        elif isinstance(lora, str) and lora.strip():
++            key += f" lora={lora.strip()}"
++        return key
+ 
+     def _send(self, text: str):
+         btrace("send>", text[:60])
+@@ -7179,6 +7195,8 @@ class Service:
+                                 if last.get("offloaded") is not None and routed else None
+                             seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
+                             lora_n = (getattr(self.engine, "info", {}) or {}).get("lora", 0)
++                            # the adapters the request was read with: the selector it sent ("all" when it named none)
++                            lora_asked = lora_selector(sampling)
+                             if (inkling_images or (hy4_images and (getattr(self, "ling32", False) or getattr(self, "q4s", False)))) and not admission_rejected and finish != "cancel":
+                                 # Inkling's and Ling-3.2-Air's pictures are ONE placeholder id each in `ids`; the engine expands them to the picture's tokens and its DONE line
+                                 # counts those (the prompt it really read): that is the prompt_tokens a client is told
+@@ -7187,8 +7205,7 @@ class Service:
+                                 "id": request_id,
+                                 "projection": (sampling or {}).get("experimental_speed_projection") is not False
+                                 if loaded else None,
+-                                "lora": (sampling or {}).get("lora") is not False
+-                                if str(lora_n) not in ("0", "", "None") else None,
++                                "lora": lora_asked if str(lora_n) not in ("0", "", "None") else None,
+                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
+                                 "gen": getattr(self.engine, "gen", None),       # #4636: the engine process this record is from
+                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
+diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
+index 3de964ef5..24d3aab7b 100644
+--- a/terminal/serve/server_parts/http_api.py
++++ b/terminal/serve/server_parts/http_api.py
+@@ -406,9 +406,14 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
+             if not number or value != int(value) or value < 0:
+                 raise ValueError("reasoning_budget_tokens: a whole number of tokens (0: no budget)")
+             value = int(value)
+-        elif key in ("experimental_speed_projection", "lora"):
++        elif key == "experimental_speed_projection":
+             if not isinstance(value, bool):
+                 raise ValueError(f"{key}: true or false")
++        elif key == "lora":
++            # a bool keeps its old meaning (true = every loaded adapter); a string is a tag or a list of tags
++            if not isinstance(value, bool) and not (isinstance(value, str) and value.strip()):
++                raise ValueError("lora: true or false, or a tag or comma-separated list of tags "
++                                 "(all, none, or the --lora-tag names)")
+         else:
+             raise ValueError(f"unknown setting {key!r}")
+         out[key] = float(value) if key in ("temperature", "top_p") else value
+@@ -585,10 +590,12 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
+                                  "false (the default for requests that leave it out, when the engine has the vector)")
+             out[key] = value
+         elif key == "lora":
+-            if not isinstance(value, bool):
+-                raise SystemExit(f"[strata] config sampling.lora={value!r}: expected true or false (the default for "
+-                                 "requests that leave it out, when the engine has an adapter)")
+-            out[key] = value
++            # a bool keeps its old meaning (true = every loaded adapter); a string is a tag or a list of tags
++            if not isinstance(value, bool) and not (isinstance(value, str) and value.strip()):
++                raise SystemExit(f"[strata] config sampling.lora={value!r}: expected true or false, or a tag or a "
++                                 "comma-separated list of tags (all, none, or the --lora-tag names); the default for "
++                                 "requests that leave it out, when the engine has adapters)")
++            out[key] = value.strip() if isinstance(value, str) else value
+         elif key == "loop_passes":
+             if not number or not math.isfinite(float(value)) or value != int(value) or int(value) < 1:
+                 raise SystemExit(f"[strata] config sampling.loop_passes={value!r}: expected an integer >= 1")
+diff --git a/terminal/serve/test_server.py b/terminal/serve/test_server.py
+index 4f67fc01e..d8cb95479 100644
+--- a/terminal/serve/test_server.py
++++ b/terminal/serve/test_server.py
+@@ -1836,7 +1836,10 @@ class SharedPrefix(unittest.TestCase):
+     def test_lora_key(self):
+         self.assertIn("lora=0", self.keys(lora=False))
+         self.assertIn("lora=1", self.keys(lora=True))
+-        for absent in ({}, {"lora": None}, {"lora": 0}, {"lora": "off"}):   # only a bool sets it
++        self.assertIn("lora=p3", self.keys(lora="p3"))                     # a tag selects that adapter
++        self.assertIn("lora=pi,p3", self.keys(lora="pi,p3"))               # so does a list of them
++        self.assertIn("lora=off", self.keys(lora="off"))                   # a word too (the engine reads off = none)
++        for absent in ({}, {"lora": None}, {"lora": 0}, {"lora": ""}, {"lora": " "}):   # a bool or a tag sets it
+             self.assertFalse([k for k in self.keys(**absent) if k.startswith("lora=")], absent)
+ 
+     def test_messages_resolve_to_the_boundary_token(self):
+-- 
+2.56.1
+

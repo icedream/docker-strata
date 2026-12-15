@@ -27,7 +27,7 @@ format-patch` from the fork branch.
 | --- | --- | --- | --- |
 | `plain` | 2 | built | `-hip-gfx1100` |
 | `looped` | 3 | built | `-looped-hip-gfx1100` |
-| `q4lite` | 9 | not built | `-q4lite-hip-gfx1100` |
+| `q4lite` | 10 | not built | `-q4lite-hip-gfx1100` |
 
 The plain image is a `flash_next` geometry build and refuses the Qwen4 GGUF packs; patch 2 adds the
 `bf16e6` n-gram table format, which sits second so every variant reads those tables (one byte a value
@@ -39,7 +39,10 @@ projections (upstream #8473), which a mixed-type pack needs to read its prompts 
 patch 7 switches the HIP dequant kernels to the wide form and vectorizes the packed Q8_0 path
 (upstream #8430). Patches 8 and 9 add LoRA adapter loading: 8 is upstream #3267, which adapts the
 projections that write the residual, and 9 extends it to the sparse-attention layers' q, k and v
-projections. The loop hook
+projections. Patch 10 lets a request pick which of the loaded adapters it runs under
+(`lora=all|none|TAG[,TAG]`): the tables are installed once as the union of every `--lora` file, and a
+selection zeroes the rank blocks of the files it leaves out, because the captured graphs hold the
+tables' addresses, coverage and launch geometry. The loop hook
 is inert unless the build sets `BUILD_LOOP=1`, the guard is inert unless a run config sets
 `tool_loop_max_repeats`, and an adapter only costs kernels when one is loaded and covers a
 projection, so one `q4lite` image serves every Qwen4 pack. The former `q4lite-guard`
