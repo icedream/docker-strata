@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Wed, 16 Dec 2026 22:55:00 +0100
+Subject: [PATCH 11/11] serve: list the loaded adapters on /v1/models
+
+A client that offers adapters per session needs the tags the engine was launched with, and the
+default a request that names none runs under. Both are in the run config already (`--lora` /
+`--lora-tag` and the `sampling.lora` default), so the server publishes them on the model entry as
+`params.lora`: `supported` for the tags, `default` for the selection unnamed requests get. The tags
+are the file basenames when no `--lora-tag` follows a file, exactly as the engine names them.
+
+Inert for an engine launched without an adapter: no block is published.
+---
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 1091a016c..070e9a8f8 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -290,6 +290,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file
+     matched_key,
+     lift_reasoning_effort_arg,
+     linux_desktop,
++    lora_metadata_from_config,
+     load_shared_settings,
+     model_card_sampling,
+     open_server_warning,
+@@ -4573,6 +4574,7 @@ class Service:
+         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
+         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
+         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
++        self.lora_meta: dict = {}                     # the adapters the engine was launched with (--lora), for /v1/models
+         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
+         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
+         try:                                          # Inkling: one default thinking budget for every level (STRATA_INKLING_THINKING_BUDGET, tokens, 0 = none); None: by level
+@@ -8278,6 +8280,8 @@ def make_handler(svc: Service):
+                     if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
+                         model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
+                         loaded = True
++                    if getattr(svc, "lora_meta", None):   # the adapters the engine was launched with, for a client that
++                        model["params"] = {"lora": dict(svc.lora_meta)}   # offers them per session (--lora; tags and default)
+                     if svc.aliases:                       # #297: the aliases, and each one listed under its own id
+                         model["aliases"] = list(svc.aliases)
+                     data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases)]
+@@ -10215,6 +10219,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+                   sampling_defaults=sampling_defaults,
+                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+     svc.launch_attestation = launch_attestation
++    svc.lora_meta = lora_metadata_from_config(cfg)
+     if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata":
+         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
+     svc.offline = a.offline
+diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
+index 47e141f75..70de88e11 100644
+--- a/terminal/serve/server_parts/http_api.py
++++ b/terminal/serve/server_parts/http_api.py
+@@ -732,6 +732,36 @@ def default_model_name(cfg: dict) -> str:
+     return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
+ 
+ 
++def lora_metadata_from_config(cfg: dict) -> dict:
++    """The adapters the engine is launched with, for /v1/models: one tag per `--lora` / `--lora-scaled` file
++    (the `--lora-tag` that follows it, else the file's basename), and the `sampling.lora` default when the config
++    names one. Empty when no adapter is loaded, so a member that has none publishes no block."""
++    tags: list[str] = []
++    args = [str(x) for x in (cfg.get("args") or [])]
++    at = 0
++    while at < len(args):
++        arg = args[at]
++        if arg in ("--lora", "--lora-scaled") and at + 1 < len(args):
++            name = args[at + 1].split(":", 1)[0].replace("\\", "/").rsplit("/", 1)[-1]
++            tags.append(name)
++            at += 2
++        elif arg == "--lora-tag" and at + 1 < len(args) and tags:
++            tags[-1] = args[at + 1] or tags[-1]
++            at += 2
++        else:
++            at += 1
++    tags = [tag for i, tag in enumerate(tags) if tag and tag not in tags[:i]]
++    if not tags:
++        return {}
++    out: dict = {"supported": tags}
++    default = (cfg.get("sampling") or {}).get("lora")
++    if isinstance(default, bool):
++        out["default"] = "all" if default else "none"
++    elif isinstance(default, str) and default.strip():
++        out["default"] = default.strip()
++    return out
++
++
+ def with_current_reader(cfg: dict, package: Path) -> dict:
+     """The picture reader (vision "exe", "cpu_exe") is written into the run config as an absolute path inside the engine package's folder,
+     and that folder is named after the engine version: after an engine update, or in a container made for another card, the path is gone
+diff --git a/terminal/serve/test_server.py b/terminal/serve/test_server.py
+index 4891fa6b6..fa2cb1bf3 100644
+--- a/terminal/serve/test_server.py
++++ b/terminal/serve/test_server.py
+@@ -24,7 +24,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
+ from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
+                           PP_DONE_TAIL, Service,
+-                          StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
++                          StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_value, lora_metadata_from_config,
++                          prompt_progress,
+                           prompt_tokens_seen,
+                           request_stats, request_timings, serve, start_failure_hint)
+ from types import SimpleNamespace  # noqa: E402
+@@ -4185,6 +4186,18 @@ class WebApp(unittest.TestCase):
+             else:
+                 del engine.batch
+ 
++    def test_the_model_list_publishes_the_adapters(self):
++        """A client offers one model per adapter selection from params.lora, so the tags and the default are listed."""
++        had = self.svc.lora_meta
++        self.svc.lora_meta = {"supported": ["pi", "p3", "cyber"], "default": "pi,p3"}
++        try:
++            entry = json.loads(self.get("/v1/models")[2])["data"][0]
++            self.assertEqual(entry["params"]["lora"], {"supported": ["pi", "p3", "cyber"], "default": "pi,p3"})
++        finally:
++            self.svc.lora_meta = had
++        entry = json.loads(self.get("/v1/models")[2])["data"][0]
++        self.assertNotIn("params", entry)
++
+     def test_discovery_needs_the_api_key(self):
+         self.svc.api_key = "secret"
+         try:
+@@ -4239,6 +4252,39 @@ class WebApp(unittest.TestCase):
+             self.svc.api_key = ""
+ 
+ 
++class LoraMetadata(unittest.TestCase):
++    """The adapters a config launches: one tag per --lora file, the --lora-tag that follows it, the basename when
++    none does, and the sampling.lora default."""
++
++    def test_tags_and_default(self):
++        cfg = {"args": ["--pack", "/data/p", "--lora", "/models/a.gguf", "--lora-tag", "pi",
++                        "--lora", "/models/b.gguf", "--lora-tag", "p3", "--mtp", "/data/mtp"],
++               "sampling": {"lora": "pi,p3"}}
++        self.assertEqual(lora_metadata_from_config(cfg),
++                         {"supported": ["pi", "p3"], "default": "pi,p3"})
++
++    def test_a_file_without_a_tag_uses_its_basename(self):
++        cfg = {"args": ["--lora", "/models/qwen4-cyber-out-only-r2.gguf"], "sampling": {}}
++        self.assertEqual(lora_metadata_from_config(cfg), {"supported": ["qwen4-cyber-out-only-r2.gguf"]})
++
++    def test_scaled_entries_drop_the_scale(self):
++        cfg = {"args": ["--lora-scaled", "/models/a.gguf:0.5", "--lora-tag", "half"], "sampling": {}}
++        self.assertEqual(lora_metadata_from_config(cfg), {"supported": ["half"]})
++
++    def test_a_bool_default_keeps_its_meaning(self):
++        for value, want in ((True, "all"), (False, "none")):
++            cfg = {"args": ["--lora", "/models/a.gguf"], "sampling": {"lora": value}}
++            self.assertEqual(lora_metadata_from_config(cfg)["default"], want)
++
++    def test_no_adapters_publish_no_block(self):
++        self.assertEqual(lora_metadata_from_config({"args": ["--pack", "/data/p"], "sampling": {"lora": "pi"}}), {})
++
++    def test_a_tag_is_listed_once(self):
++        cfg = {"args": ["--lora", "/models/a.gguf", "--lora-tag", "pi", "--lora", "/models/b.gguf", "--lora-tag", "pi"],
++               "sampling": {}}
++        self.assertEqual(lora_metadata_from_config(cfg)["supported"], ["pi"])
++
++
+ class ClockedEngine(MockEngine):
+     """The mock engine with StrataEngine's clock: `last` as the engine's DONE line gives it, the conversation cache
+     holding the first REUSED tokens of every prompt."""
+--
+2.56.1
