@@ -3,7 +3,7 @@ name: carry
 # Renovate opens the ticket (the tracker line in build.env); this workflow does the carry on that
 # PR: drop patches upstream already merged, rebase the rest onto the new upstream commit (3-way for
 # context drift), regenerate the numbered series, and move the UPSTREAM_* pins. A patch that still
-# conflicts is offered to a small model (.github/carry-rescue.py) that may rewrite or drop it;
+# conflicts is offered to a model (.github/carry-rescue.py) that may rewrite or drop it;
 # its output only lands if git am accepts it. Idempotent: a re-run on an already-carried branch
 # exits early.
 

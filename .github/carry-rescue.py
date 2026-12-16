@@ -5,12 +5,13 @@ The rebase step leaves CONFLICT lines in verdict.txt and a work tree in ./up wit
 the patches that did apply. For each conflict the model receives the patch, the
 upstream diff of the touched files between the old and the new base, and the
 current file contents, and returns DROP (the change is already upstream) or a
-rewritten patch. Nothing is trusted: a rewrite must survive git am -3 and a DROP
-must pass the reverse-apply check. Afterwards the whole series is replayed onto
-the new base in canonical order, because the variants of build.sh are the first N
-patches and an appended rewrite would land in the wrong variant. When the replay
-is clean the numbered series and the build.env pins are regenerated exactly as
-the deterministic path would have.
+rewritten patch. MODEL_CHAIN is tried in order: the first model that answers
+wins; one that errors falls through to the next. Nothing is trusted: a rewrite
+must survive git am -3 and a DROP must pass the reverse-apply check. Afterwards
+the whole series is replayed onto the new base in canonical order, because the
+variants of build.sh are the first N patches and an appended rewrite would land
+in the wrong variant. When the replay is clean the numbered series and the
+build.env pins are regenerated exactly as the deterministic path would have.
 """
 import json
 import os
@@ -22,19 +23,35 @@ import urllib.request
 
 UP = "up"
 PROVIDER = os.environ.get("CARRY_PROVIDER", "mistral")
-MODEL = os.environ.get("CARRY_MODEL", {
-    "mistral": "mistral-small-latest",
-    "hetzner": "z-ai/glm-5.3-flash",
-    "anthropic": "claude-haiku-5-5",
-}[PROVIDER])
+# Models tried in order per call; the first that answers wins. The tail entries
+# are the availability fallback: a model that errors (quota, auth, unknown id)
+# falls through to the next. Each entry carries its own output cap so an
+# over-large max_tokens cannot take the fallback down with the primary.
+# CARRY_MODEL (space-separated ids) replaces the chain; CARRY_MAX_TOKENS
+# overrides every entry's cap.
+MODEL_CHAIN = {
+    "mistral": [("v4.1-flash-1017", 60000), ("mistral-medium-latest", 32000)],
+    "hetzner": [("z-ai/glm-5.3-flash", 8000)],
+    "anthropic": [("claude-haiku-5-5", 8000)],
+}[PROVIDER]
+if os.environ.get("CARRY_MODEL"):
+    _cap = int(os.environ.get("CARRY_MAX_TOKENS", 16000))
+    MODEL_CHAIN = [(m, _cap) for m in os.environ["CARRY_MODEL"].split()]
+elif os.environ.get("CARRY_MAX_TOKENS"):
+    _cap = int(os.environ["CARRY_MAX_TOKENS"])
+    MODEL_CHAIN = [(m, _cap) for m, _ in MODEL_CHAIN]
 API = os.environ.get("CARRY_API_URL") or {
     "mistral": "https://api.mistral.ai/v1/chat/completions",
     "hetzner": "https://inference.hetzner.com/v1/chat/completions",
     "anthropic": "https://api.anthropic.com/v1/messages",
 }[PROVIDER]
-MAX_TOKENS = 8000
-CONTENT_CAP = 15000  # per file
-DIFF_CAP = 30000
+TIMEOUT_S = int(os.environ.get("CARRY_TIMEOUT_S", 300))
+# Per-file and per-diff ceilings for what the model sees; larger files truncate
+# from the top. The chain's head model reads files whole at these sizes; a
+# fallback model that cannot hold the prompt errors out and the attempt fails
+# visibly rather than degrading silently.
+CONTENT_CAP = 150000  # per file
+DIFF_CAP = 100000
 
 
 def git(*args, check=True):
@@ -108,18 +125,11 @@ def norm(text):
     )
 
 
-def call_model(prompt, attempt_note=""):
-    system = (
-        "You rebase git format-patch files onto a newer upstream base. "
-        "Output DROP if the patch's change is already contained upstream. "
-        "Otherwise output the full corrected patch between PATCH_BEGIN and PATCH_END, "
-        "keeping the original From:, Date:, Subject:, and trailer lines intact and "
-        "only fixing context/hunk line numbers. No prose."
-    ) + attempt_note
+def _chat_once(model, max_tokens, system, prompt):
     if PROVIDER == "anthropic":
         body = {
-            "model": MODEL,
-            "max_tokens": MAX_TOKENS,
+            "model": model,
+            "max_tokens": max_tokens,
             "system": system,
             "messages": [{"role": "user", "content": prompt}],
         }
@@ -131,8 +141,8 @@ def call_model(prompt, attempt_note=""):
         extract = lambda d: "".join(b.get("text", "") for b in d["content"])
     else:
         body = {
-            "model": MODEL,
-            "max_tokens": MAX_TOKENS,
+            "model": model,
+            "max_tokens": max_tokens,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": prompt},
@@ -144,8 +154,26 @@ def call_model(prompt, attempt_note=""):
         }
         extract = lambda d: d["choices"][0]["message"]["content"]
     req = urllib.request.Request(API, data=json.dumps(body).encode(), headers=headers)
-    with urllib.request.urlopen(req, timeout=120) as r:
+    with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
         return extract(json.loads(r.read()))
+
+
+def call_model(prompt, attempt_note=""):
+    system = (
+        "You rebase git format-patch files onto a newer upstream base. "
+        "Output DROP if the patch's change is already contained upstream. "
+        "Otherwise output the full corrected patch between PATCH_BEGIN and PATCH_END, "
+        "keeping the original From:, Date:, Subject:, and trailer lines intact and "
+        "only fixing context/hunk line numbers. No prose."
+    ) + attempt_note
+    errors = []
+    for model, max_tokens in MODEL_CHAIN:
+        try:
+            return _chat_once(model, max_tokens, system, prompt)
+        except Exception as e:
+            errors.append(f"{model}: {type(e).__name__}: {e}")
+            print(f"rescue model failed: {model}: {type(e).__name__}: {e}")
+    raise RuntimeError("every model in the chain failed: " + "; ".join(errors))
 
 
 def build_prompt(text, old_sha, new_sha):
