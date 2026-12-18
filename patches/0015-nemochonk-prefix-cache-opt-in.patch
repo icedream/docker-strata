@@ -1,0 +1,79 @@
+From 61379e35531f296db4718bae38c3a958e0cdb76b Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Fri, 18 Dec 2026 23:33:11 +0100
+Subject: [PATCH] fix(nemochonk): make prompt-prefix reuse opt-in
+
+The HTTP server restored a stored prefix before every request and checkpointed after every turn.
+Those snapshots outlive the request that wrote them, and reuse_prefix already refuses non-strict
+token matches, so what remains is the state restore itself: two requests that should be independent
+could answer from each other's KV and GDP state, which is enough to make deterministic sampling
+diverge between identical prompts.
+
+Reuse is still there for callers that accept that cost, behind STRATA_NC_PREFIX_CACHE=1. Off, the
+request starts from reset_state() and nothing is checkpointed.
+---
+ engine/src/nemochonk/nc_http_server.hpp | 20 ++++++++++++++++----
+ 1 file changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/engine/src/nemochonk/nc_http_server.hpp b/engine/src/nemochonk/nc_http_server.hpp
+index f8ef794a..c055e38d 100644
+--- a/engine/src/nemochonk/nc_http_server.hpp
++++ b/engine/src/nemochonk/nc_http_server.hpp
+@@ -378,6 +378,13 @@ struct JParser {
+     }
+ };
+ 
++// Prefix reuse is opt-in: the snapshots it restores can carry another request's state.
++static inline bool nc_prefix_cache_enabled() {
++    const char* e = std::getenv("STRATA_NC_PREFIX_CACHE");
++    if (e == nullptr) return false;
++    return std::string(e) == "1" || std::string(e) == "true" || std::string(e) == "on";
++}
++
+ static inline std::string json_escape(const std::string& in) {
+     std::string out;
+     out.reserve(in.size() + 16);
+@@ -987,7 +994,12 @@ inline int run_openai_http_server(NcEngine& eng,
+         std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_counter);
+ 
+         std::string err;
+-        const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
++        int cache_n = 0;
++        if (nc_prefix_cache_enabled()) {
++            cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
++        } else {
++            eng.reset_state();
++        }
+         if (cache_n < 0) {
+             send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+             nc_close_sock(cli);
+@@ -1012,7 +1024,7 @@ inline int run_openai_http_server(NcEngine& eng,
+                 nc_close_sock(cli);
+                 continue;
+             }
+-            eng.save_prefix_checkpoint();
++            if (nc_prefix_cache_enabled()) eng.save_prefix_checkpoint();
+             if (!eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
+                                         temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+@@ -1055,7 +1067,7 @@ inline int run_openai_http_server(NcEngine& eng,
+         }
+         auto t_pp1 = std::chrono::steady_clock::now();
+         double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
+-        if ((int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint();
++        if (nc_prefix_cache_enabled() && (int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint();
+ 
+         bool client_alive = true;
+         if (stream) {
+@@ -1299,7 +1311,7 @@ inline int run_openai_http_server(NcEngine& eng,
+         }
+ 
+         auto t_tg1 = std::chrono::steady_clock::now();
+-        if (gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint();
++        if (nc_prefix_cache_enabled() && gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint();
+         double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
+         const int pp_total_n = (int)prompt_ids.size();
+         const int pp_n = delta_n;
+-- 
+2.56.1
+

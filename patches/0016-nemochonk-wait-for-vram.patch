@@ -1,0 +1,141 @@
+From 90a344953e5905a9ccbfb8c9d166e021c9b18682 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Fri, 18 Dec 2026 23:33:36 +0100
+Subject: [PATCH] feat(nemochonk): wait for VRAM to be released before loading
+
+The pool starts the next member as soon as the incumbent's Pods are gone, and a Pod disappearing is
+not the same as its VRAM being released: a load that begins in that window dies with "cudaMalloc
+... out of memory". tools/wait-for-vram reads the driver's accounting and blocks until the card has
+room, so a member boots safely regardless of what the scheduler believes.
+
+Thresholds apply only to cards large enough to hold the model, so an iGPU slice cannot block a free
+discrete card, and a threshold no card can satisfy fails immediately instead of starting a certain
+out-of-memory.
+---
+ Dockerfile.nemochonk-hip |  8 +++-
+ tools/wait-for-vram      | 82 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 88 insertions(+), 2 deletions(-)
+ create mode 100755 tools/wait-for-vram
+
+diff --git a/Dockerfile.nemochonk-hip b/Dockerfile.nemochonk-hip
+index b5c46288..4e6d6a75 100644
+--- a/Dockerfile.nemochonk-hip
++++ b/Dockerfile.nemochonk-hip
+@@ -21,8 +21,8 @@
+ #   python3 /opt/strata/terminal/serve/server.py --engine strata --config <config.json> \
+ #     --host 0.0.0.0 --port 8080 --no-api-key
+ #
+-# The NEMOCHONK_CACHE env switch is patch 0014's: prompt reuse is opt-in because the engine's snapshot
+-# bookkeeping can serve another conversation's state.
++# Prompt-prefix reuse is opt-in (STRATA_NC_PREFIX_CACHE=1): the snapshots it restores outlive the
++# request that wrote them, so by default each request starts from a clean state. see patch 0015.
+ ARG ROCM_IMAGE=rocm/dev-ubuntu-24.04:7.14.1-full
+ FROM ${ROCM_IMAGE}
+ 
+@@ -45,6 +45,7 @@ RUN cmake -S engine/src/nemochonk -B build-nemochonk -G Ninja \
+  && cmake --build build-nemochonk -j"$(nproc)" --target strata-nemochonk nc_unit_test \
+  && install -m 0755 build-nemochonk/strata-nemochonk /usr/local/bin/strata-nemochonk \
+  && install -m 0755 build-nemochonk/nc_unit_test /usr/local/bin/nc_unit_test \
++ && install -m 0755 /opt/strata-src/tools/wait-for-vram /usr/local/bin/wait-for-vram \
+  && rm -rf build-nemochonk
+ 
+ # Strata's server layer: nemochonk_kind.py detects the engine by its exe name and speaks --serve.
+@@ -54,4 +55,7 @@ ENV PYTHONPATH=/opt/strata/terminal
+ # ROCm's runtime libraries live outside the loader's default path in this base.
+ ENV LD_LIBRARY_PATH=/opt/rocm/lib
+ 
++# A member that boots while the previous one still holds the card dies on cudaMalloc, so put the
++# preflight in front of the engine: `docker run ... <image> wait-for-vram -- strata-nemochonk ...`
++# (the fleet member does exactly that).
+ ENTRYPOINT ["/usr/local/bin/strata-nemochonk"]
+diff --git a/tools/wait-for-vram b/tools/wait-for-vram
+new file mode 100755
+index 00000000..845f2b0a
+--- /dev/null
++++ b/tools/wait-for-vram
+@@ -0,0 +1,82 @@
++#!/bin/sh
++# Wait until the GPUs have their memory back before a model is loaded.
++#
++# A Pod disappearing is not the same as its VRAM being released: the engine that just exited can
++# still hold the card for a while, and a load started in that window dies with
++# "cudaMalloc ... out of memory". Read the driver's accounting and wait for room instead of trusting
++# the Pod event.
++#
++# Usage: wait-for-vram [--min-free-mib N] [--timeout S] [--poll S] -- <command...>
++#   --min-free-mib  free memory required on every visible card (MiB, default 21000)
++#   --timeout       give up after this many seconds (default 900, 0 waits forever)
++#   --poll          seconds between reads (default 2)
++set -eu
++
++min_free_mib=21000
++timeout_s=900
++poll_s=2
++
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --min-free-mib) min_free_mib=$2; shift 2 ;;
++    --timeout)      timeout_s=$2; shift 2 ;;
++    --poll)         poll_s=$2; shift 2 ;;
++    --)             shift; break ;;
++    *)              break ;;
++  esac
++done
++
++if [ $# -eq 0 ]; then
++  echo "wait-for-vram: no command given" >&2
++  exit 2
++fi
++
++cards=$(ls -d /sys/class/drm/card[0-9]*/device 2>/dev/null || true)
++if [ -z "$cards" ]; then
++  echo "wait-for-vram: no DRM cards visible, starting anyway" >&2
++  exec "$@"
++fi
++
++min_free_bytes=$((min_free_mib * 1024 * 1024))
++waited=0
++reported=0
++while :; do
++  ok=1
++  eligible=0
++  report=""
++  for dev in $cards; do
++    # Connectors expose a device directory too; only a card that reports memory is interesting.
++    [ -r "$dev/mem_info_vram_total" ] || continue
++    used=$(cat "$dev/mem_info_vram_used" 2>/dev/null || echo 0)
++    total=$(cat "$dev/mem_info_vram_total" 2>/dev/null || echo 0)
++    free=$((total - used))
++    report="$report $(basename "$(dirname "$dev")"):$((free / 1024 / 1024))/$((total / 1024 / 1024))MiB"
++    # A card that could not hold the model in the first place is not a reason to wait: an iGPU
++    # reporting a slice of system memory must not block a discrete card that is already free.
++    if [ "$total" -ge "$min_free_bytes" ]; then
++      eligible=$((eligible + 1))
++      if [ "$free" -lt "$min_free_bytes" ]; then ok=0; fi
++    fi
++  done
++  # No card is large enough to satisfy the threshold, so waiting cannot help: say so and fail rather
++  # than start a load that is certain to run out of memory.
++  if [ "$eligible" -eq 0 ]; then
++    echo "wait-for-vram: no card reports ${min_free_mib}MiB total:$report" >&2
++    exit 1
++  fi
++  if [ "$ok" -eq 1 ]; then
++    echo "wait-for-vram: ${min_free_mib}MiB free after ${waited}s:$report" >&2
++    exec "$@"
++  fi
++  if [ "$timeout_s" -gt 0 ] && [ "$waited" -ge "$timeout_s" ]; then
++    echo "wait-for-vram: gave up after ${waited}s, free:$report" >&2
++    exit 1
++  fi
++  # One line on entry and then every 30s, so a wedged swap is visible without flooding the log.
++  if [ "$reported" -eq 0 ] || [ $((waited % 30)) -lt "$poll_s" ]; then
++    echo "wait-for-vram: waiting for ${min_free_mib}MiB, free:$report (${waited}s)" >&2
++    reported=$((reported + 1))
++  fi
++  sleep "$poll_s"
++  waited=$((waited + poll_s))
++done
+-- 
+2.56.1
+

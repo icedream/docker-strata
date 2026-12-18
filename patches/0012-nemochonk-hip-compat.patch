@@ -1,98 +1,175 @@
-From 15c90440457886c7e1322fb9e759416a62d707bf Mon Sep 17 00:00:00 2001
+From d652509175653f6e7eef999ed0c34785ecf20432 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
-Date: Fri, 18 Dec 2026 21:49:02 +0100
-Subject: [PATCH] build(hip): add the NemoChonk image recipe
+Date: Fri, 18 Dec 2026 21:48:39 +0100
+Subject: [PATCH] build(hip): give the NemoChonk engine the HIP shims it still
+ lacks
 
-The main engine's STRATA_BUILD_NEMOCHONK requires native CUDA and refuses HIP, so on this site the
-model runs from engine/src/nemochonk's own CMake project. This recipe builds that project with
-NEMOCHONK_HIP for the card's gfx target, installs the engine and its unit test, and carries the
-terminal/serve tree that drives it over --serve with the engine, its HTTP server and the shim all
-able to start from the same image.
+nc_elastic.hpp includes <cuda.h> and resolves cuMem* at run time through
+cudaGetDriverEntryPoint; hip_compat carried neither, so a HIP build of
+engine/src/nemochonk stopped at the first include.
 
-Kept out of Dockerfile.hip on purpose: the two recipes share a base and little else, and folding the
-standalone project into the main build would put a CUDA-only option in the HIP image's path.
+Adds the cuMem* to hipMem* mapping as hip_compat/cuda.h, the same shim the poly engine's
+HIP build carries, and maps the entry-point lookup and its result codes onto HIP's in
+cuda_runtime.h. Both are additive, so the main engine's HIP build sees no change.
+
+The HIP build of this engine is tracked by Strata PR #10173; these are the two gaps its
+branch still misses at 8014537d.
 ---
- Dockerfile.nemochonk-hip                      | 55 +++++++++++++++++++
- .../include/strata/hip_compat/cuda_runtime.h  |  7 +++
- 2 files changed, 62 insertions(+)
- create mode 100644 Dockerfile.nemochonk-hip
+ engine/include/strata/hip_compat/cuda.h       | 106 ++++++++++++++++++
+ .../include/strata/hip_compat/cuda_runtime.h  |  16 ++-
+ 2 files changed, 116 insertions(+), 6 deletions(-)
+ create mode 100644 engine/include/strata/hip_compat/cuda.h
 
-diff --git a/Dockerfile.nemochonk-hip b/Dockerfile.nemochonk-hip
+diff --git a/engine/include/strata/hip_compat/cuda.h b/engine/include/strata/hip_compat/cuda.h
 new file mode 100644
-index 00000000..04fd87d0
+index 00000000..9b6057b4
 --- /dev/null
-+++ b/Dockerfile.nemochonk-hip
-@@ -0,0 +1,55 @@
-+# syntax=docker/dockerfile:1
-+#
-+# NemoChonk on AMD Radeon: the standalone `strata-nemochonk` engine, plus the Strata
-+# terminal/serve tree that drives it over `--serve`.
-+#
-+# Why a separate recipe instead of Dockerfile.hip: the main engine's STRATA_BUILD_NEMOCHONK option
-+# requires native NVIDIA CUDA (engine/CMakeLists.txt refuses it under HIP), so on AMD this model runs
-+# from engine/src/nemochonk's own CMake project, which carries its own NEMOCHONK_HIP option.
-+#
-+# Build:
-+#   docker build -f Dockerfile.nemochonk-hip -t strata:nemochonk-hip .
-+#   docker build -f Dockerfile.nemochonk-hip --build-arg HIP_ARCHITECTURES=gfx1100 -t strata:nemochonk-hip .
-+#
-+# Run (engine only):
-+#   docker run --rm --device /dev/kfd --device /dev/dri --ulimit memlock=-1 -p 8080:8080 \
-+#     -v <models>:/models strata:nemochonk-hip \
-+#     strata-nemochonk --model /models/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf \
-+#       --ctx 393216 --host 0.0.0.0 --port 8080 --cpu-threads 12 --reasoning max
-+#
-+# Run under Strata's server (what the pool member does, for /health and /metrics/prometheus):
-+#   python3 /opt/strata/terminal/serve/server.py --engine strata --config <config.json> \
-+#     --host 0.0.0.0 --port 8080 --no-api-key
-+#
-+# The NEMOCHONK_CACHE env switch is patch 0014's: prompt reuse is opt-in because the engine's snapshot
-+# bookkeeping can serve another conversation's state.
-+ARG ROCM_IMAGE=rocm/dev-ubuntu-24.04:7.14.1-full
-+FROM ${ROCM_IMAGE}
++++ b/engine/include/strata/hip_compat/cuda.h
+@@ -0,0 +1,106 @@
++#pragma once
++// Included only by STRATA_ENABLE_HIP builds (the hip_compat directory precedes the ROCm includes on the
++// include path).  It maps the CUDA driver API surface strata-poly uses for its virtual-memory-managed VRAM
++// (cuMemCreate, cuMemMap, ...) onto HIP's memory management API, which the HIP runtime provides.
++#if defined(_WIN32)
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#endif
++#include <hip/hip_runtime.h>
++#if defined(_WIN32)
++#ifdef far
++#undef far
++#endif
++#ifdef near
++#undef near
++#endif
++#ifdef OUT
++#undef OUT
++#endif
++#ifdef IN
++#undef IN
++#endif
++#endif
 +
-+ARG HIP_ARCHITECTURES=gfx1100
++// ROCm gives the VRAM of a released handle back only when the addresses it was mapped at are freed, and frees only
++// a whole reservation (#13): Engine::vmm_unmap() reserves the addresses again for the pieces it keeps.  Measured on
++// Linux; Windows' HIP runtime is another implementation and keeps the plain release until it is measured there.
++#if !defined(_WIN32)
++#define STRATA_VMM_RELEASE_WITH_ADDRESSES 1
++#endif
 +
-+RUN apt-get update && apt-get install -y --no-install-recommends \
-+      build-essential cmake ninja-build git ca-certificates python3 \
-+ && rm -rf /var/lib/apt/lists/*
++// ROCm on Linux maps a piece with amdgpu's GEM_VA call, which queues the page-table update and returns: the kernel
++// that touches the piece next can find its pages not there yet (Engine::vmm_settle() has the measurement and the
++// wait).  Windows' HIP runtime is another implementation, and the same use of a piece has not faulted there.
++#if !defined(_WIN32)
++#define STRATA_VMM_MAP_SETTLES 1
++#endif
 +
-+WORKDIR /opt/strata-src
-+# The whole tree, because the CMake project reads engine/CMakeLists.txt for its version and
-+# src/quant for the S*_K codecs it reuses.
-+COPY . /opt/strata-src
++// ROCm 7.2.4 under WSL2 (librocdxg 1.2.2, an RX 9070 XT) refuses hipMemSetAccess (hipErrorInvalidValue) on a piece
++// mapped after a larger one in the same reservation - 64 MiB then 1 MiB, 2 then 1, 64 then 4 - while pieces of one
++// size always pass (64 + 64, 8 + 8, 1 + 1 MiB): the expert cache lost its shorter last piece, and an attention cache
++// grown to its reservation's end failed.  Native ROCm 7.2.4 (/dev/kfd) refuses the shorter last piece of the expert cache
++// the same way.  Under WSL (Engine::vmm_map()) every piece of every reservation is one size; on native Linux only the
++// expert cache's.
++#if !defined(_WIN32)
++#define STRATA_VMM_EQUAL_PIECES 1
++#endif
 +
-+RUN cmake -S engine/src/nemochonk -B build-nemochonk -G Ninja \
-+      -DCMAKE_BUILD_TYPE=Release \
-+      -DNEMOCHONK_HIP=ON \
-+      -DCMAKE_HIP_ARCHITECTURES=${HIP_ARCHITECTURES} \
-+      -DCMAKE_PREFIX_PATH=/opt/rocm \
-+ && cmake --build build-nemochonk -j"$(nproc)" --target strata-nemochonk nc_unit_test \
-+ && install -m 0755 build-nemochonk/strata-nemochonk /usr/local/bin/strata-nemochonk \
-+ && install -m 0755 build-nemochonk/nc_unit_test /usr/local/bin/nc_unit_test \
-+ && rm -rf build-nemochonk
++// A prompt's buffers are not lent to the expert cache between prompts on any HIP build (Engine::alloc()).  With them
++// lent, strata-poly crashed inside the HIP runtime's kernel launch in 15 of 16 runs: a SIGSEGV in libamdhip64 under
++// the dequantize launch of a dense product into the lent work memory (ROCm 7.2.4 with librocdxg, WSL2's way to the
++// Windows driver; an RX 9070 XT with some experts in RAM).  Native Windows has an access violation in amdhip64_7.dll
++// on the first long prompt of every start that fits the same path (issue 305, RX 7600 XT, Qwen3.6 UD-Q3_K_M with
++// some experts in RAM; not yet run with the lending off).  Native Linux (KFD) never showed it: off there to match.
++#define STRATA_VMM_NO_PROMPT_LEND 1
 +
-+# Strata's server layer: nemochonk_kind.py detects the engine by its exe name and speaks --serve.
-+RUN mkdir -p /opt/strata \
-+ && cp -r /opt/strata-src/terminal /opt/strata/terminal
-+ENV PYTHONPATH=/opt/strata/terminal
++typedef hipError_t CUresult;
++typedef int CUdevice;
++// HIP's own CUdeviceptr/handle equivalents are pointer-typed; CUDA's are integers, and strata-poly's Mapped
++// struct stores them as unsigned long long.  Keep CUDA's shape and cast in the wrappers below.
++typedef unsigned long long CUdeviceptr;
++typedef unsigned long long CUmemGenericAllocationHandle;
++typedef hipMemAllocationProp CUmemAllocationProp;
++typedef hipMemAccessDesc CUmemAccessDesc;
 +
-+ENTRYPOINT ["/usr/local/bin/strata-nemochonk"]
++#define CUDA_SUCCESS hipSuccess
++#define CU_MEM_ALLOCATION_TYPE_PINNED hipMemAllocationTypePinned
++#define CU_MEM_LOCATION_TYPE_DEVICE hipMemLocationTypeDevice
++#define CU_MEM_ACCESS_FLAGS_PROT_READWRITE hipMemAccessFlagsProtReadWrite
++#define CU_MEM_ALLOC_GRANULARITY_MINIMUM hipMemAllocationGranularityMinimum
++#define CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED hipDeviceAttributeVirtualMemoryManagementSupported
++
++#define cuDeviceGet hipDeviceGet
++#define cuDeviceGetAttribute hipDeviceGetAttribute
++#define cuMemGetAllocationGranularity hipMemGetAllocationGranularity
++
++inline CUresult cuMemRelease(CUmemGenericAllocationHandle handle) {
++    return hipMemRelease((hipMemGenericAllocationHandle_t) handle);
++}
++
++inline CUresult cuMemCreate(CUmemGenericAllocationHandle* handle, size_t size, const CUmemAllocationProp* prop,
++                            unsigned long long flags) {
++    return hipMemCreate((hipMemGenericAllocationHandle_t*) handle, size, prop, flags);
++}
++
++inline CUresult cuGetErrorString(CUresult err, const char** s) {
++    *s = hipGetErrorString(err);
++    return hipSuccess;
++}
++inline CUresult cuMemAddressReserve(CUdeviceptr* ptr, size_t size, size_t alignment, CUdeviceptr addr,
++                                    unsigned long long flags) {
++    return hipMemAddressReserve((void**) ptr, size, alignment, (void*) addr, flags);
++}
++inline CUresult cuMemAddressFree(CUdeviceptr ptr, size_t size) { return hipMemAddressFree((void*) ptr, size); }
++inline CUresult cuMemMap(CUdeviceptr ptr, size_t size, size_t offset, CUmemGenericAllocationHandle handle,
++                         unsigned long long flags) {
++    return hipMemMap((void*) ptr, size, offset, (hipMemGenericAllocationHandle_t) handle, flags);
++}
++inline CUresult cuMemUnmap(CUdeviceptr ptr, size_t size) { return hipMemUnmap((void*) ptr, size); }
++inline CUresult cuMemSetAccess(CUdeviceptr ptr, size_t size, const CUmemAccessDesc* desc, size_t count) {
++    return hipMemSetAccess((void*) ptr, size, desc, count);
++}
 diff --git a/engine/include/strata/hip_compat/cuda_runtime.h b/engine/include/strata/hip_compat/cuda_runtime.h
-index eb11df94..e44cd3d5 100644
+index 4e6e279e..eb11df94 100644
 --- a/engine/include/strata/hip_compat/cuda_runtime.h
 +++ b/engine/include/strata/hip_compat/cuda_runtime.h
-@@ -192,3 +192,10 @@ typedef hipDriverEntryPointQueryResult cudaDriverEntryPointQueryResult;
- #define cudaDriverEntryPointSuccess hipDriverEntryPointSuccess
- #define cudaEnableDefault hipEnableDefault
- #endif
+@@ -45,11 +45,6 @@
+ #define cudaEventElapsedTime hipEventElapsedTime
+ #define cudaEventQuery hipEventQuery
+ #define cudaEventRecord hipEventRecord
+-#if (HIP_VERSION_MAJOR > 6) || (HIP_VERSION_MAJOR == 6 && HIP_VERSION_MINOR >= 2)
+-#define cudaEventRecordWithFlags hipEventRecordWithFlags
+-#define cudaEventRecordDefault hipEventRecordDefault
+-#define cudaEventRecordExternal hipEventRecordExternal
+-#endif
+ #define cudaEventSynchronize hipEventSynchronize
+ #define cudaEvent_t hipEvent_t
+ #define cudaFree hipFree
+@@ -69,7 +64,6 @@
+ #define cudaGraphExecDestroy hipGraphExecDestroy
+ #define cudaGraphExec_t hipGraphExec_t
+ #define cudaGraphGetNodes hipGraphGetNodes
+-#define cudaGraphInstantiateWithFlags hipGraphInstantiateWithFlags
+ #define cudaGraphLaunch hipGraphLaunch
+ #define cudaGraphUpload hipGraphUpload
+ #define cudaGraph_t hipGraph_t
+@@ -188,3 +182,13 @@ inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
+ #define cudaMemcpyFromSymbol(dst, symbol, ...) hipMemcpyFromSymbol(dst, HIP_SYMBOL(symbol), __VA_ARGS__)
+ 
+ #include "intrinsics.hpp"
 +
-+// Graph and event entry points the NemoChonk engine reaches for on the fused-GR path; HIP has each of
-+// them under its own name.
-+#define cudaGraphInstantiateWithFlags hipGraphInstantiateWithFlags
-+#define cudaEventRecordWithFlags hipEventRecordWithFlags
-+#define cudaEventRecordDefault hipEventRecordDefault
-+#define cudaEventRecordExternal hipEventRecordExternal
++// The driver entry point lookup, which the elastic VMM code uses to resolve cuMem* at run time.
++// HIP has the same call and result set; the CU symbols it asks for do not exist, so a lookup there
++// returns null and the engine keeps elastic off.
++#if !defined(CUDART_VERSION)
++typedef hipDriverEntryPointQueryResult cudaDriverEntryPointQueryResult;
++#define cudaGetDriverEntryPoint hipGetDriverEntryPoint
++#define cudaDriverEntryPointSuccess hipDriverEntryPointSuccess
++#define cudaEnableDefault hipEnableDefault
++#endif
 -- 
 2.56.1
 
