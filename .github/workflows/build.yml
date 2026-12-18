@@ -80,10 +80,13 @@ jobs:
         id: patches
         run: |
           set -eu
-          n=$( ./build.sh patch-count "${{ matrix.variant }}" )
+          # A variant applies a range, not a count from the first patch: nemochonk builds a different
+          # tree, so the main engine's patches must not reach it.
+          set -- $( ./build.sh patch-range "${{ matrix.variant }}" )
+          from=$1; to=$2
           git -C work/strata config user.name "github-actions[bot]"
           git -C work/strata config user.email "github-actions[bot]@users.noreply.github.com"
-          for p in $( ls patches/*.patch | head -n "$n" ); do
+          for p in $( ls patches/*.patch | sed -n "${from},${to}p" ); do
             git -C work/strata am "$GITHUB_WORKSPACE/$p"
           done
           echo "revision=$( git -C work/strata rev-parse HEAD )" >> "$GITHUB_OUTPUT"
