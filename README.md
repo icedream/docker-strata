@@ -28,7 +28,7 @@ format-patch` from the fork branch.
 | `plain` | 2 | built | `-hip-gfx1100` |
 | `looped` | 3 | built | `-looped-hip-gfx1100` |
 | `q4lite` | 11 | not built | `-q4lite-hip-gfx1100` |
-| `nemochonk` | 12 to 13 | not built | `-nemochonk-hip-gfx1100` |
+| `nemochonk` | 12 to 14 | not built | `-nemochonk-hip-gfx1100` |
 
 `nemochonk` is the exception to the "patches onto the pinned release" rule: the NemoChonk engine is not
 upstream yet, so this variant builds the standalone engine from `NEMOCHONK_SHA` in `build.env` and

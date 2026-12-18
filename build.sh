@@ -18,7 +18,7 @@ case "$VARIANT" in
   plain)        PATCHES=2; INKLING=1; LOOP=0; DOCKERFILE=Dockerfile.hip; SUFFIX=-hip-gfx1100 ;;
   looped)       PATCHES=3; INKLING=1; LOOP=1; DOCKERFILE=Dockerfile.hip; SUFFIX=-looped-hip-gfx1100 ;;
   q4lite)       PATCHES=11; INKLING=0; LOOP=0; DOCKERFILE=Dockerfile.hip; SUFFIX=-q4lite-hip-gfx1100 ;;
-  nemochonk)    PATCH_FROM=12; PATCHES=13; INKLING=0; LOOP=0; DOCKERFILE=Dockerfile.nemochonk-hip; SUFFIX=-nemochonk-hip-gfx1100
+  nemochonk)    PATCH_FROM=12; PATCHES=14; INKLING=0; LOOP=0; DOCKERFILE=Dockerfile.nemochonk-hip; SUFFIX=-nemochonk-hip-gfx1100
                 VARIANT_REPO=$NEMOCHONK_REPO; VARIANT_SHA=$NEMOCHONK_SHA ;;
   *) echo "unknown variant '$VARIANT' (plain | looped | q4lite | nemochonk)" >&2; exit 2 ;;
 esac
