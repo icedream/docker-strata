@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [plain, looped, q4lite]
+        variant: [plain, looped, q4lite, nemochonk]
     steps:
       - uses: actions/checkout@v7.0.1
 

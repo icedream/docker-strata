@@ -1,0 +1,98 @@
+From 15c90440457886c7e1322fb9e759416a62d707bf Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Fri, 18 Dec 2026 21:49:02 +0100
+Subject: [PATCH] build(hip): add the NemoChonk image recipe
+
+The main engine's STRATA_BUILD_NEMOCHONK requires native CUDA and refuses HIP, so on this site the
+model runs from engine/src/nemochonk's own CMake project. This recipe builds that project with
+NEMOCHONK_HIP for the card's gfx target, installs the engine and its unit test, and carries the
+terminal/serve tree that drives it over --serve with the engine, its HTTP server and the shim all
+able to start from the same image.
+
+Kept out of Dockerfile.hip on purpose: the two recipes share a base and little else, and folding the
+standalone project into the main build would put a CUDA-only option in the HIP image's path.
+---
+ Dockerfile.nemochonk-hip                      | 55 +++++++++++++++++++
+ .../include/strata/hip_compat/cuda_runtime.h  |  7 +++
+ 2 files changed, 62 insertions(+)
+ create mode 100644 Dockerfile.nemochonk-hip
+
+diff --git a/Dockerfile.nemochonk-hip b/Dockerfile.nemochonk-hip
+new file mode 100644
+index 00000000..04fd87d0
+--- /dev/null
++++ b/Dockerfile.nemochonk-hip
+@@ -0,0 +1,55 @@
++# syntax=docker/dockerfile:1
++#
++# NemoChonk on AMD Radeon: the standalone `strata-nemochonk` engine, plus the Strata
++# terminal/serve tree that drives it over `--serve`.
++#
++# Why a separate recipe instead of Dockerfile.hip: the main engine's STRATA_BUILD_NEMOCHONK option
++# requires native NVIDIA CUDA (engine/CMakeLists.txt refuses it under HIP), so on AMD this model runs
++# from engine/src/nemochonk's own CMake project, which carries its own NEMOCHONK_HIP option.
++#
++# Build:
++#   docker build -f Dockerfile.nemochonk-hip -t strata:nemochonk-hip .
++#   docker build -f Dockerfile.nemochonk-hip --build-arg HIP_ARCHITECTURES=gfx1100 -t strata:nemochonk-hip .
++#
++# Run (engine only):
++#   docker run --rm --device /dev/kfd --device /dev/dri --ulimit memlock=-1 -p 8080:8080 \
++#     -v <models>:/models strata:nemochonk-hip \
++#     strata-nemochonk --model /models/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf \
++#       --ctx 393216 --host 0.0.0.0 --port 8080 --cpu-threads 12 --reasoning max
++#
++# Run under Strata's server (what the pool member does, for /health and /metrics/prometheus):
++#   python3 /opt/strata/terminal/serve/server.py --engine strata --config <config.json> \
++#     --host 0.0.0.0 --port 8080 --no-api-key
++#
++# The NEMOCHONK_CACHE env switch is patch 0014's: prompt reuse is opt-in because the engine's snapshot
++# bookkeeping can serve another conversation's state.
++ARG ROCM_IMAGE=rocm/dev-ubuntu-24.04:7.14.1-full
++FROM ${ROCM_IMAGE}
++
++ARG HIP_ARCHITECTURES=gfx1100
++
++RUN apt-get update && apt-get install -y --no-install-recommends \
++      build-essential cmake ninja-build git ca-certificates python3 \
++ && rm -rf /var/lib/apt/lists/*
++
++WORKDIR /opt/strata-src
++# The whole tree, because the CMake project reads engine/CMakeLists.txt for its version and
++# src/quant for the S*_K codecs it reuses.
++COPY . /opt/strata-src
++
++RUN cmake -S engine/src/nemochonk -B build-nemochonk -G Ninja \
++      -DCMAKE_BUILD_TYPE=Release \
++      -DNEMOCHONK_HIP=ON \
++      -DCMAKE_HIP_ARCHITECTURES=${HIP_ARCHITECTURES} \
++      -DCMAKE_PREFIX_PATH=/opt/rocm \
++ && cmake --build build-nemochonk -j"$(nproc)" --target strata-nemochonk nc_unit_test \
++ && install -m 0755 build-nemochonk/strata-nemochonk /usr/local/bin/strata-nemochonk \
++ && install -m 0755 build-nemochonk/nc_unit_test /usr/local/bin/nc_unit_test \
++ && rm -rf build-nemochonk
++
++# Strata's server layer: nemochonk_kind.py detects the engine by its exe name and speaks --serve.
++RUN mkdir -p /opt/strata \
++ && cp -r /opt/strata-src/terminal /opt/strata/terminal
++ENV PYTHONPATH=/opt/strata/terminal
++
++ENTRYPOINT ["/usr/local/bin/strata-nemochonk"]
+diff --git a/engine/include/strata/hip_compat/cuda_runtime.h b/engine/include/strata/hip_compat/cuda_runtime.h
+index eb11df94..e44cd3d5 100644
+--- a/engine/include/strata/hip_compat/cuda_runtime.h
++++ b/engine/include/strata/hip_compat/cuda_runtime.h
+@@ -192,3 +192,10 @@ typedef hipDriverEntryPointQueryResult cudaDriverEntryPointQueryResult;
+ #define cudaDriverEntryPointSuccess hipDriverEntryPointSuccess
+ #define cudaEnableDefault hipEnableDefault
+ #endif
++
++// Graph and event entry points the NemoChonk engine reaches for on the fused-GR path; HIP has each of
++// them under its own name.
++#define cudaGraphInstantiateWithFlags hipGraphInstantiateWithFlags
++#define cudaEventRecordWithFlags hipEventRecordWithFlags
++#define cudaEventRecordDefault hipEventRecordDefault
++#define cudaEventRecordExternal hipEventRecordExternal
+-- 
+2.56.1
+

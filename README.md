@@ -28,6 +28,12 @@ format-patch` from the fork branch.
 | `plain` | 2 | built | `-hip-gfx1100` |
 | `looped` | 3 | built | `-looped-hip-gfx1100` |
 | `q4lite` | 11 | not built | `-q4lite-hip-gfx1100` |
+| `nemochonk` | 12 to 13 | not built | `-nemochonk-hip-gfx1100` |
+
+`nemochonk` is the exception to the "patches onto the pinned release" rule: the NemoChonk engine is not
+upstream yet, so this variant builds the standalone engine from `NEMOCHONK_SHA` in `build.env` and
+applies only patches 12 and 13 to it. The main engine's `STRATA_BUILD_NEMOCHONK` requires native CUDA,
+which is why the AMD path is the standalone project.
 
 The plain image is a `flash_next` geometry build and refuses the Qwen4 GGUF packs; patch 2 adds the
 `bf16e6` n-gram table format, which sits second so every variant reads those tables (one byte a value

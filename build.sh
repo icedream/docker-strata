@@ -8,11 +8,19 @@ cd "$(dirname "$0")"
 
 MODE=${1:?mode required: patch-count | dockerfile | args | build}
 VARIANT=${2:?variant required}
+# A variant names the patches it applies and the tree they apply to. The first three build the main
+# engine from the pinned release; nemochonk builds the standalone engine from the NemoChonk branch,
+# because the main engine's STRATA_BUILD_NEMOCHONK is CUDA-only.
+VARIANT_REPO=$UPSTREAM_REPO
+VARIANT_SHA=$UPSTREAM_SHA
+PATCH_FROM=1
 case "$VARIANT" in
   plain)        PATCHES=2; INKLING=1; LOOP=0; DOCKERFILE=Dockerfile.hip; SUFFIX=-hip-gfx1100 ;;
   looped)       PATCHES=3; INKLING=1; LOOP=1; DOCKERFILE=Dockerfile.hip; SUFFIX=-looped-hip-gfx1100 ;;
   q4lite)       PATCHES=11; INKLING=0; LOOP=0; DOCKERFILE=Dockerfile.hip; SUFFIX=-q4lite-hip-gfx1100 ;;
-  *) echo "unknown variant '$VARIANT' (plain | looped | q4lite)" >&2; exit 2 ;;
+  nemochonk)    PATCH_FROM=12; PATCHES=13; INKLING=0; LOOP=0; DOCKERFILE=Dockerfile.nemochonk-hip; SUFFIX=-nemochonk-hip-gfx1100
+                VARIANT_REPO=$NEMOCHONK_REPO; VARIANT_SHA=$NEMOCHONK_SHA ;;
+  *) echo "unknown variant '$VARIANT' (plain | looped | q4lite | nemochonk)" >&2; exit 2 ;;
 esac
 
 case "$MODE" in
@@ -38,12 +46,14 @@ EOF
     shift 3
     WORK=$(mktemp -d)
     trap 'rm -rf "$WORK"' EXIT
-    git clone --quiet --filter=blob:none "$UPSTREAM_REPO" "$WORK/strata"
-    ( git -C "$WORK/strata" checkout -q "$UPSTREAM_SHA" ) || {
-      git -C "$WORK/strata" fetch -q origin "$UPSTREAM_SHA"
+    git clone --quiet --filter=blob:none "$VARIANT_REPO" "$WORK/strata"
+    ( git -C "$WORK/strata" checkout -q "$VARIANT_SHA" ) || {
+      git -C "$WORK/strata" fetch -q origin "$VARIANT_SHA"
       git -C "$WORK/strata" checkout -q FETCH_HEAD
     }
-    for p in $(ls patches/*.patch | head -n "$PATCHES"); do
+    # Patches are a range, not a count from one: a variant whose tree is not the pinned release starts
+    # at its own first patch and leaves the main engine's patches unapplied.
+    for p in $(ls patches/*.patch | sed -n "${PATCH_FROM},${PATCHES}p"); do
       git -C "$WORK/strata" am -q "$PWD/$p"
     done
     REVISION=$(git -C "$WORK/strata" rev-parse HEAD)
