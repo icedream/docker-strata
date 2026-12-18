@@ -47,8 +47,10 @@ jobs:
         id: pins
         run: |
           . ./build.env
-          echo "upstream-repo=${UPSTREAM_REPO#*github.com/}" >> "$GITHUB_OUTPUT"
-          echo "upstream-sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          # The tree is per variant: nemochonk builds the NemoChonk branch, not the pinned release.
+          repo=$( ./build.sh repo "${{ matrix.variant }}" )
+          echo "upstream-repo=${repo#*github.com/}" >> "$GITHUB_OUTPUT"
+          echo "upstream-sha=$( ./build.sh sha "${{ matrix.variant }}" )" >> "$GITHUB_OUTPUT"
           echo "registry=$REGISTRY" >> "$GITHUB_OUTPUT"
           echo "release=${UPSTREAM_RELEASE#v}" >> "$GITHUB_OUTPUT"
 

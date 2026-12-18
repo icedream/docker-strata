@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the site's Strata images from the numbered patches in patches/.
-# Modes: patch-count <variant> | patch-range <variant> | dockerfile <variant> | suffix <variant> | args <variant> <version> <revision> | build <variant> <version> [--push]
+# Modes: patch-count <variant> | patch-range <variant> | repo <variant> | sha <variant> | dockerfile <variant> | suffix <variant> | args <variant> <version> <revision> | build <variant> <version> [--push]
 set -eu
 cd "$(dirname "$0")"
 . ./build.env
@@ -26,6 +26,8 @@ esac
 case "$MODE" in
   patch-count) echo "$PATCHES" ;;
   patch-range) echo "$PATCH_FROM $PATCHES" ;;
+  repo)        echo "$VARIANT_REPO" ;;
+  sha)         echo "$VARIANT_SHA" ;;
   dockerfile)  echo "$DOCKERFILE" ;;
   suffix)      echo "$SUFFIX" ;;
   args)
