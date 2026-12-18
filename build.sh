@@ -44,6 +44,8 @@ EOF
   build)
     VERSION=${3:?version required}
     shift 3
+    PUSH=
+    if [ "${1-}" = "--push" ]; then PUSH=1; fi
     WORK=$(mktemp -d)
     trap 'rm -rf "$WORK"' EXIT
     git clone --quiet --filter=blob:none "$VARIANT_REPO" "$WORK/strata"
