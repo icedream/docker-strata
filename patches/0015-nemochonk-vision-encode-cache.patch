@@ -1,0 +1,93 @@
+From 2a5475e8bd095b1ee32678601e69143bdd748e8b Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Sat, 19 Dec 2026 18:49:39 +0100
+Subject: [PATCH 2/2] perf(nemochonk): cache vision encodes by image content
+
+A conversation that re-sends a picture pays the Pixtral encode on every turn: the encode runs before
+prefix reuse and nothing caches it. The server writes each request's pictures to freshly named temp
+files, so a path key never repeats while the bytes do.
+
+Four entries is enough for a working set and bounds the cost at a few hundred megabytes of host RAM.
+A downscaled retry, taken when the encoder runs out of memory, is cached under the full-size key, so
+a later hit may cost resolution but never wrong state.
+---
+ engine/src/nemochonk/nc_main.cpp | 43 ++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/engine/src/nemochonk/nc_main.cpp b/engine/src/nemochonk/nc_main.cpp
+index b21e73dab..eb03ba2a2 100644
+--- a/engine/src/nemochonk/nc_main.cpp
++++ b/engine/src/nemochonk/nc_main.cpp
+@@ -27,6 +27,7 @@
+ #include <random>
+ #include <sstream>
+ #include <string>
++#include <map>
+ #include <thread>
+ #include <vector>
+ 
+@@ -444,6 +445,29 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
+                     std::vector<uint16_t> bf16;
+                     int tokens = 0;
+                 };
++                // The server writes every request's pictures to freshly named temp files, so the path
++                // never repeats while the bytes do. Keying on content pays the Pixtral encode once per
++                // distinct picture instead of once per turn. A cache entry is what that encode produced,
++                // including the downscaled retry the encoder falls back to under memory pressure; that
++                // only costs resolution on a later hit, never wrong state.
++                static std::map<uint64_t, EncodedImg> img_cache;
++                static std::deque<uint64_t> img_cache_lru;
++                const size_t img_cache_cap = 4;
++                auto img_content_hash = [](const std::string& path, bool& ok) -> uint64_t {
++                    std::ifstream f(path, std::ios::binary);
++                    if (!f) { ok = false; return 0; }
++                    uint64_t h = 1469598103934665603ull;
++                    char buf[65536];
++                    while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
++                        const std::streamsize n = f.gcount();
++                        for (std::streamsize i = 0; i < n; ++i) {
++                            h ^= (unsigned char)buf[i];
++                            h *= 1099511628211ull;
++                        }
++                    }
++                    ok = true;
++                    return h;
++                };
+                 std::vector<EncodedImg> enc_imgs(image_paths.size());
+                 size_t img_total_tokens = 0;
+                 bool img_encode_err = false;
+@@ -453,12 +477,31 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
+                         stopped_prefill = true;
+                         break;
+                     }
++                    bool hash_ok = false;
++                    const uint64_t img_key = img_content_hash(image_paths[k], hash_ok);
++                    if (hash_ok) {
++                        auto hit = img_cache.find(img_key);
++                        if (hit != img_cache.end()) {
++                            enc_imgs[k] = hit->second;
++                            std::fprintf(stderr, "[nc] mmproj cache hit (%d vision tokens)\n", enc_imgs[k].tokens);
++                            img_total_tokens += (size_t)enc_imgs[k].tokens + 1; // vision tokens + [IMG_END]
++                            continue;
++                        }
++                    }
+                     if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err)) {
+                         std::printf("ERR %s\n", err.c_str());
+                         std::fflush(stdout);
+                         img_encode_err = true;
+                         break;
+                     }
++                    if (hash_ok) {
++                        img_cache[img_key] = enc_imgs[k];
++                        img_cache_lru.push_back(img_key);
++                        while (img_cache_lru.size() > img_cache_cap) {
++                            img_cache.erase(img_cache_lru.front());
++                            img_cache_lru.pop_front();
++                        }
++                    }
+                     img_total_tokens += (size_t)enc_imgs[k].tokens + 1; // vision tokens + [IMG_END]
+                 }
+                 if (img_encode_err) continue;
+-- 
+2.56.1
+
