@@ -1,7 +1,7 @@
-From 4bc1b8b116bf897938d7f558588aa67d328b08a5 Mon Sep 17 00:00:00 2001
+From c84c9035f00693759b823cc5a22a22d8f1498c77 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Fri, 18 Dec 2026 23:33:11 +0100
-Subject: [PATCH 4/5] fix(nemochonk): make prompt-prefix reuse opt-in
+Subject: [PATCH 3/4] fix(nemochonk): make prompt-prefix reuse opt-in
 
 The HTTP server restored a stored prefix before every request and checkpointed after every turn.
 Those snapshots outlive the request that wrote them, and reuse_prefix already refuses non-strict
@@ -16,7 +16,7 @@ request starts from reset_state() and nothing is checkpointed.
  1 file changed, 16 insertions(+), 4 deletions(-)
 
 diff --git a/engine/src/nemochonk/nc_http_server.hpp b/engine/src/nemochonk/nc_http_server.hpp
-index f8ef794a..c055e38d 100644
+index 2f35e71a..29babe45 100644
 --- a/engine/src/nemochonk/nc_http_server.hpp
 +++ b/engine/src/nemochonk/nc_http_server.hpp
 @@ -378,6 +378,13 @@ struct JParser {
@@ -47,7 +47,7 @@ index f8ef794a..c055e38d 100644
          if (cache_n < 0) {
              send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
              nc_close_sock(cli);
-@@ -1012,7 +1024,7 @@ inline int run_openai_http_server(NcEngine& eng,
+@@ -1060,7 +1072,7 @@ inline int run_openai_http_server(NcEngine& eng,
                  nc_close_sock(cli);
                  continue;
              }
@@ -56,7 +56,7 @@ index f8ef794a..c055e38d 100644
              if (!eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
                                          temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                  send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
-@@ -1055,7 +1067,7 @@ inline int run_openai_http_server(NcEngine& eng,
+@@ -1077,7 +1089,7 @@ inline int run_openai_http_server(NcEngine& eng,
          }
          auto t_pp1 = std::chrono::steady_clock::now();
          double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
@@ -65,7 +65,7 @@ index f8ef794a..c055e38d 100644
  
          bool client_alive = true;
          if (stream) {
-@@ -1299,7 +1311,7 @@ inline int run_openai_http_server(NcEngine& eng,
+@@ -1321,7 +1333,7 @@ inline int run_openai_http_server(NcEngine& eng,
          }
  
          auto t_tg1 = std::chrono::steady_clock::now();

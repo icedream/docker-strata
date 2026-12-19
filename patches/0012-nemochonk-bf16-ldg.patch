@@ -1,7 +1,7 @@
-From 68d9a22c9878fcfcddb3b0f133ea6d27dc29e3b9 Mon Sep 17 00:00:00 2001
+From 5bd557d2ec9bac5c885aa7c6eb81eeb4204861ef Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Sat, 19 Dec 2026 03:53:59 +0100
-Subject: [PATCH 1/5] fix(hip): load bf16 through __ldg on the .strata kernels
+Subject: [PATCH 1/4] fix(hip): load bf16 through __ldg on the .strata kernels
 
 The .strata FWHT path loads bf16 with __ldg. HIP overloads that intrinsic for the scalar types it
 knows and not for __hip_bfloat16, so the kernel fails to compile under HIP with "no matching function

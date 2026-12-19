@@ -1,7 +1,7 @@
-From 271b4878b745537371180ed4d1d4e09492cbb32d Mon Sep 17 00:00:00 2001
+From ae8d9e74d8ff21a22b93726f7d937427dc1ce72f Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Sat, 19 Dec 2026 03:54:29 +0100
-Subject: [PATCH 2/5] build(hip): add the NemoChonk image recipe
+Subject: [PATCH 2/4] build(hip): add the NemoChonk image recipe
 
 The main engine's STRATA_BUILD_NEMOCHONK requires native CUDA and refuses HIP, so on this site the
 model runs from engine/src/nemochonk's own CMake project. This recipe builds that project with
