@@ -28,18 +28,20 @@ format-patch` from the fork branch.
 | `plain` | 2 | built | `-hip-gfx1100` |
 | `looped` | 3 | built | `-looped-hip-gfx1100` |
 | `q4lite` | 11 | not built | `-q4lite-hip-gfx1100` |
-| `nemochonk` | 12 to 15 | not built | `-nemochonk-hip-gfx1100` |
+| `nemochonk` | 12 to 14 | not built | `-nemochonk-hip-gfx1100` |
 
 `nemochonk` is the exception to the "patches onto the pinned release" rule: the NemoChonk engine is not
 upstream yet, so this variant builds the standalone engine from `NEMOCHONK_SHA` in `build.env` and
-applies patches 12 to 15 to it. The main engine's `STRATA_BUILD_NEMOCHONK` requires native CUDA,
+applies patches 12 to 14 to it. The main engine's `STRATA_BUILD_NEMOCHONK` requires native CUDA,
 which is why the AMD path is the standalone project.
 
-Four patches: the image recipe (12), which builds the standalone engine for the card's gfx target and
-carries the terminal/serve tree; prompt-prefix reuse as opt-in (13) because the snapshots it restores
-are not provably the caller's own state; the Pixtral encoder compiled for HIP instead of falling back
-to its CPU path (14); and vision encodes cached by image content (15), because the encode runs before
-prefix reuse and a conversation that re-sends a picture otherwise pays for it every turn.
+Three patches: the image recipe (12), which builds the standalone engine for the card's gfx target and
+carries the terminal/serve tree with the Python dependencies server.py imports; prompt-prefix reuse as
+opt-in (13) because the snapshots it restores are not provably the caller's own state; and the Pixtral
+encoder compiled for HIP instead of falling back to its CPU path (14).
+
+The vision encode cache is not here because upstream has it (`--image-cache-mib`, keyed on a content
+hash and refusing to cache a shrunk encode).
 
 Patches that used to be here were dropped once upstream covered them: the HIP compatibility layer,
 and a guard for the MTP verify rollback. Both compiled and behaved the same without them on the
