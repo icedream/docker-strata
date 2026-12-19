@@ -1,4 +1,4 @@
-From c84c9035f00693759b823cc5a22a22d8f1498c77 Mon Sep 17 00:00:00 2001
+From 22708884fe86362c315298606d6846be768542ab Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Fri, 18 Dec 2026 23:33:11 +0100
 Subject: [PATCH 3/4] fix(nemochonk): make prompt-prefix reuse opt-in

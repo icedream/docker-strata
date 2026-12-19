@@ -1,4 +1,4 @@
-From ae8d9e74d8ff21a22b93726f7d937427dc1ce72f Mon Sep 17 00:00:00 2001
+From 17c2be0c8038fc7c14b60589b998bbc13efd2d17 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Sat, 19 Dec 2026 03:54:29 +0100
 Subject: [PATCH 2/4] build(hip): add the NemoChonk image recipe

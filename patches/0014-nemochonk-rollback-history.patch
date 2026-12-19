@@ -1,4 +1,4 @@
-From c6c598dd7802839520d4d79336e77413f7a615cf Mon Sep 17 00:00:00 2001
+From 494fa3d361b8985fe6e10e77085d8a16d1924a7e Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Sat, 19 Dec 2026 12:06:25 +0100
 Subject: [PATCH 4/4] fix(nemochonk): never roll a reject back from history
@@ -16,10 +16,10 @@ to. Neither touches PrefixCheckpoint or reuse_prefix, so multi-turn caching is u
  1 file changed, 15 insertions(+), 2 deletions(-)
 
 diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
-index 796100fb..07504e09 100644
+index 617cebcf..d14e7fb6 100644
 --- a/engine/src/nemochonk/nc_engine.cu
 +++ b/engine/src/nemochonk/nc_engine.cu
-@@ -6279,6 +6279,15 @@ void NcEngine::reset_state() {
+@@ -6298,6 +6298,15 @@ void NcEngine::reset_state() {
              cudaMemsetAsync(gs.k_conv, 0, (size_t)cfg_.gdp_k_dim() * 3 * 2, g.stream);
              cudaMemsetAsync(gs.v_conv, 0, (size_t)cfg_.gdp_v_dim() * 3 * 2, g.stream);
              cudaMemsetAsync(gs.ssm, 0, (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float), g.stream);
@@ -35,7 +35,7 @@ index 796100fb..07504e09 100644
          }
      }
      if (impl_->mtp.loaded) impl_->mtp.pos = 0;
-@@ -6904,6 +6913,10 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams*
+@@ -6923,6 +6932,10 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams*
      const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 && lookup_cap >= 1);
      depth = nc_max_verify_drafts(depth, opts_.max_chunk);   // --chunk 1: 0, plain decode
      int req_depth = depth;
@@ -46,7 +46,7 @@ index 796100fb..07504e09 100644
      if (opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
          req_depth = std::clamp(impl_->mtp_eff_depth, 0, depth);
          if (req_depth == 0) {
-@@ -6913,7 +6926,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams*
+@@ -6932,7 +6945,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams*
              }
          }
      }
@@ -55,7 +55,7 @@ index 796100fb..07504e09 100644
          int nxt = 0;
          if (sp) {
              std::vector<float> lg;
-@@ -6950,7 +6963,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams*
+@@ -6969,7 +6982,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams*
      }
  
      if (!used_lookup) {
