@@ -1,8 +1,8 @@
-From 1914cb7d9007c7558943ff7891e8f7ed4f0d3a39 Mon Sep 17 00:00:00 2001
+From a867e9025ef900637a6dd843cf6afec72d0d8c93 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Fri, 18 Dec 2026 22:01:41 +0100
-Subject: [PATCH] fix(nemochonk): never roll a reject back from history that
- outlives a reset
+Subject: [PATCH 3/5] fix(nemochonk): never roll a reject back from history
+ that outlives a reset
 
 step_mtp_impl's verify rollback copies GDP conv/ssm out of a six-slot history that reset_state()
 never cleared, and the rollback has no guard of its own: recording is gated on record_gdp_hist,
@@ -17,10 +17,10 @@ to. Neither touches PrefixCheckpoint or reuse_prefix, so multi-turn caching is u
  1 file changed, 15 insertions(+), 2 deletions(-)
 
 diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
-index 4b007243..bb08d7d2 100644
+index 7725d1c2..3a2b9dc6 100644
 --- a/engine/src/nemochonk/nc_engine.cu
 +++ b/engine/src/nemochonk/nc_engine.cu
-@@ -4219,6 +4219,15 @@ void NcEngine::reset_state() {
+@@ -5723,6 +5723,15 @@ void NcEngine::reset_state() {
              cudaMemsetAsync(gs.k_conv, 0, (size_t)cfg_.gdp_k_dim() * 3 * 2, g.stream);
              cudaMemsetAsync(gs.v_conv, 0, (size_t)cfg_.gdp_v_dim() * 3 * 2, g.stream);
              cudaMemsetAsync(gs.ssm, 0, (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float), g.stream);
@@ -36,7 +36,7 @@ index 4b007243..bb08d7d2 100644
          }
      }
      if (impl_->mtp.loaded) impl_->mtp.pos = 0;
-@@ -4750,6 +4759,10 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams*
+@@ -6326,6 +6335,10 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams*
                                nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk) >= 1);
      depth = nc_max_verify_drafts(depth, opts_.max_chunk);   // --chunk 1: 0, plain decode
      int req_depth = depth;
@@ -47,7 +47,7 @@ index 4b007243..bb08d7d2 100644
      if (opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
          req_depth = std::clamp(impl_->mtp_eff_depth, 0, depth);
          if (req_depth == 0) {
-@@ -4759,7 +4772,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams*
+@@ -6335,7 +6348,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams*
              }
          }
      }
@@ -56,7 +56,7 @@ index 4b007243..bb08d7d2 100644
          int nxt = 0;
          if (sp) {
              std::vector<float> lg;
-@@ -4796,7 +4809,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams*
+@@ -6372,7 +6385,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams*
      }
  
      if (!used_lookup) {

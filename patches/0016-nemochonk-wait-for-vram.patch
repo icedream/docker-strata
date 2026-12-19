@@ -1,37 +1,22 @@
-From 90a344953e5905a9ccbfb8c9d166e021c9b18682 Mon Sep 17 00:00:00 2001
+From d727f9ffec0d3058045489c343f4b856a6fe3963 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
-Date: Fri, 18 Dec 2026 23:33:36 +0100
-Subject: [PATCH] feat(nemochonk): wait for VRAM to be released before loading
+Date: Sat, 19 Dec 2026 03:56:45 +0100
+Subject: [PATCH 5/5] feat(nemochonk): wait for VRAM to be released before
+ loading
 
 The pool starts the next member as soon as the incumbent's Pods are gone, and a Pod disappearing is
-not the same as its VRAM being released: a load that begins in that window dies with "cudaMalloc
-... out of memory". tools/wait-for-vram reads the driver's accounting and blocks until the card has
-room, so a member boots safely regardless of what the scheduler believes.
-
-Thresholds apply only to cards large enough to hold the model, so an iGPU slice cannot block a free
-discrete card, and a threshold no card can satisfy fails immediately instead of starting a certain
-out-of-memory.
+not the same as its VRAM being released: a load that begins in that window dies on cudaMalloc.
+tools/wait-for-vram reads the driver's accounting and blocks until the card has room.
 ---
- Dockerfile.nemochonk-hip |  8 +++-
+ Dockerfile.nemochonk-hip |  1 +
  tools/wait-for-vram      | 82 ++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 88 insertions(+), 2 deletions(-)
+ 2 files changed, 83 insertions(+)
  create mode 100755 tools/wait-for-vram
 
 diff --git a/Dockerfile.nemochonk-hip b/Dockerfile.nemochonk-hip
-index b5c46288..4e6d6a75 100644
+index c23a59fb..4e6d6a75 100644
 --- a/Dockerfile.nemochonk-hip
 +++ b/Dockerfile.nemochonk-hip
-@@ -21,8 +21,8 @@
- #   python3 /opt/strata/terminal/serve/server.py --engine strata --config <config.json> \
- #     --host 0.0.0.0 --port 8080 --no-api-key
- #
--# The NEMOCHONK_CACHE env switch is patch 0014's: prompt reuse is opt-in because the engine's snapshot
--# bookkeeping can serve another conversation's state.
-+# Prompt-prefix reuse is opt-in (STRATA_NC_PREFIX_CACHE=1): the snapshots it restores outlive the
-+# request that wrote them, so by default each request starts from a clean state. see patch 0015.
- ARG ROCM_IMAGE=rocm/dev-ubuntu-24.04:7.14.1-full
- FROM ${ROCM_IMAGE}
- 
 @@ -45,6 +45,7 @@ RUN cmake -S engine/src/nemochonk -B build-nemochonk -G Ninja \
   && cmake --build build-nemochonk -j"$(nproc)" --target strata-nemochonk nc_unit_test \
   && install -m 0755 build-nemochonk/strata-nemochonk /usr/local/bin/strata-nemochonk \
@@ -40,14 +25,6 @@ index b5c46288..4e6d6a75 100644
   && rm -rf build-nemochonk
  
  # Strata's server layer: nemochonk_kind.py detects the engine by its exe name and speaks --serve.
-@@ -54,4 +55,7 @@ ENV PYTHONPATH=/opt/strata/terminal
- # ROCm's runtime libraries live outside the loader's default path in this base.
- ENV LD_LIBRARY_PATH=/opt/rocm/lib
- 
-+# A member that boots while the previous one still holds the card dies on cudaMalloc, so put the
-+# preflight in front of the engine: `docker run ... <image> wait-for-vram -- strata-nemochonk ...`
-+# (the fleet member does exactly that).
- ENTRYPOINT ["/usr/local/bin/strata-nemochonk"]
 diff --git a/tools/wait-for-vram b/tools/wait-for-vram
 new file mode 100755
 index 00000000..845f2b0a
