@@ -1,0 +1,111 @@
+From f675acab3565b967bbf98a3daffa204608ea55d8 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Sat, 19 Dec 2026 19:08:47 +0100
+Subject: [PATCH 2/3] fix(nemochonk): make prompt-prefix reuse opt-in
+
+The server restored a stored prefix before every request and checkpointed after every turn. Those
+snapshots outlive the request that wrote them, and reuse_prefix already refuses non-strict token
+matches, so what remains is the state restore itself: two requests that should be independent could
+answer from each other's KV and GDP state.
+
+Reuse stays available for callers that accept that, behind STRATA_NC_PREFIX_CACHE=1. Off, a request
+starts from reset_state() and nothing is checkpointed.
+---
+ engine/src/nemochonk/nc_http_server.hpp | 28 ++++++++++++++++++-------
+ 1 file changed, 20 insertions(+), 8 deletions(-)
+
+diff --git a/engine/src/nemochonk/nc_http_server.hpp b/engine/src/nemochonk/nc_http_server.hpp
+index d3dfd2f71..70c9cb3ae 100644
+--- a/engine/src/nemochonk/nc_http_server.hpp
++++ b/engine/src/nemochonk/nc_http_server.hpp
+@@ -380,6 +380,13 @@ struct JParser {
+     }
+ };
+ 
++// Prefix reuse is opt-in: the snapshots it restores can carry another request's state.
++static inline bool nc_prefix_cache_enabled() {
++    const char* e = std::getenv("STRATA_NC_PREFIX_CACHE");
++    if (e == nullptr) return false;
++    return std::string(e) == "1" || std::string(e) == "true" || std::string(e) == "on";
++}
++
+ static inline std::string json_escape(const std::string& in) {
+     std::string out;
+     out.reserve(in.size() + 16);
+@@ -1096,7 +1103,12 @@ inline int run_openai_http_server(NcEngine& eng,
+         std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_counter);
+ 
+         std::string err;
+-        const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
++        int cache_n = 0;
++        if (nc_prefix_cache_enabled()) {
++            cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
++        } else {
++            eng.reset_state();
++        }
+         if (cache_n < 0) {
+             send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+             nc_close_sock(cli);
+@@ -1163,7 +1175,7 @@ inline int run_openai_http_server(NcEngine& eng,
+             if (split_pos > cache_n && split_pos <= inst_split) {
+                 prefill_ok = eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err, prefill_progress);
+                 if (prefill_ok) {
+-                    eng.save_prefix_checkpoint();
++                    if (nc_prefix_cache_enabled()) eng.save_prefix_checkpoint();
+                     if (inst_split > split_pos) {
+                         prefill_ok = eng.forward_tokens(prompt_ids.data() + split_pos, inst_split - split_pos, false, nullptr, nullptr, err, prefill_progress);
+                     }
+@@ -1186,7 +1198,7 @@ inline int run_openai_http_server(NcEngine& eng,
+                 if (split_pos > inst_split && split_pos < (int)prompt_ids.size()) {
+                     prefill_ok = eng.forward_tokens(prompt_ids.data() + inst_split, split_pos - inst_split, false, nullptr, nullptr, err, prefill_progress);
+                     if (prefill_ok) {
+-                        eng.save_prefix_checkpoint();
++                        if (nc_prefix_cache_enabled()) eng.save_prefix_checkpoint();
+                         prefill_ok = eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
+                                                             temp, top_p, min_p, top_k, rng(), &next_id, err, prefill_progress);
+                     }
+@@ -1214,12 +1226,12 @@ inline int run_openai_http_server(NcEngine& eng,
+                     prefill_ok = eng.forward_tokens(prompt_ids.data() + pos, chunk, false, nullptr, nullptr, err, prefill_progress);
+                 }
+                 pos += chunk;
+-                if (prefill_ok && split_pos > 0 && pos == split_pos && pos < N) eng.save_prefix_checkpoint();
++                if (prefill_ok && split_pos > 0 && pos == split_pos && pos < N) if (nc_prefix_cache_enabled()) eng.save_prefix_checkpoint();
+             }
+         } else if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
+             prefill_ok = eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err, prefill_progress);
+             if (prefill_ok) {
+-                eng.save_prefix_checkpoint();
++                if (nc_prefix_cache_enabled()) eng.save_prefix_checkpoint();
+                 prefill_ok = eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
+                                                     temp, top_p, min_p, top_k, rng(), &next_id, err, prefill_progress);
+             }
+@@ -1230,7 +1242,7 @@ inline int run_openai_http_server(NcEngine& eng,
+         if (!prefill_ok) {
+             if (!client_alive) {
+                 if (eng.cur_pos() >= 4096) {
+-                    eng.save_prefix_checkpoint();
++                    if (nc_prefix_cache_enabled()) eng.save_prefix_checkpoint();
+                 }
+                 std::fprintf(stderr, "[nc-http] #%llu client disconnected during prefill at pos=%d/%d\n",
+                              (unsigned long long)req_counter, eng.cur_pos(), (int)prompt_ids.size());
+@@ -1246,7 +1258,7 @@ inline int run_openai_http_server(NcEngine& eng,
+         }
+         auto t_pp1 = std::chrono::steady_clock::now();
+         double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
+-        if ((int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint();
++        if ((int)prompt_ids.size() >= 16) if (nc_prefix_cache_enabled()) eng.save_prefix_checkpoint();
+ 
+         if (stream && client_alive) {
+             std::ostringstream c0;
+@@ -1479,7 +1491,7 @@ inline int run_openai_http_server(NcEngine& eng,
+         }
+ 
+         auto t_tg1 = std::chrono::steady_clock::now();
+-        if (gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint();
++        if (gen_cnt > 0 && eng.cur_pos() >= 16) if (nc_prefix_cache_enabled()) eng.save_prefix_checkpoint();
+         double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
+         const int pp_total_n = (int)prompt_ids.size();
+         const int pp_n = delta_n;
+-- 
+2.56.1
+
