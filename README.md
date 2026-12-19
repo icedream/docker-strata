@@ -28,18 +28,17 @@ format-patch` from the fork branch.
 | `plain` | 2 | built | `-hip-gfx1100` |
 | `looped` | 3 | built | `-looped-hip-gfx1100` |
 | `q4lite` | 11 | not built | `-q4lite-hip-gfx1100` |
-| `nemochonk` | 12 to 16 | not built | `-nemochonk-hip-gfx1100` |
+| `nemochonk` | 12 to 15 | not built | `-nemochonk-hip-gfx1100` |
 
 `nemochonk` is the exception to the "patches onto the pinned release" rule: the NemoChonk engine is not
 upstream yet, so this variant builds the standalone engine from `NEMOCHONK_SHA` in `build.env` and
-applies patches 12 to 16 to it. The main engine's `STRATA_BUILD_NEMOCHONK` requires native CUDA,
+applies patches 12 to 15 to it. The main engine's `STRATA_BUILD_NEMOCHONK` requires native CUDA,
 which is why the AMD path is the standalone project.
 
-What those five patches carry, beyond the HIP support the engine still lacks on this card (12) and the
+What those four patches carry, beyond the HIP support the engine still lacks on this card (12) and the
 image recipe (13): a rejected draft can no longer be rolled back from GDP history that outlives a
-reset (14), prompt-prefix reuse is opt-in because the snapshots it restores are not provably the
-caller's own state (15), and `wait-for-vram` holds a member's boot until the driver reports room on
-the card, since a drained Pod does not mean released VRAM (16).
+reset (14), and prompt-prefix reuse is opt-in because the snapshots it restores are not provably the
+caller's own state (15).
 
 What those five patches carry, beyond the HIP shims that make the engine compile at all (12) and the
 image recipe (13): a rejected draft can no longer be rolled back from GDP history that outlives a
