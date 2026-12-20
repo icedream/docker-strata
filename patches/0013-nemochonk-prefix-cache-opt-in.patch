@@ -1,7 +1,7 @@
-From f675acab3565b967bbf98a3daffa204608ea55d8 Mon Sep 17 00:00:00 2001
+From 129127c68a9cbe850cf62cca7a703a0a43ab7904 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Sat, 19 Dec 2026 19:08:47 +0100
-Subject: [PATCH 2/3] fix(nemochonk): make prompt-prefix reuse opt-in
+Subject: [PATCH 2/5] fix(nemochonk): make prompt-prefix reuse opt-in
 
 The server restored a stored prefix before every request and checkpointed after every turn. Those
 snapshots outlive the request that wrote them, and reuse_prefix already refuses non-strict token

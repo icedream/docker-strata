@@ -1,0 +1,47 @@
+From 912ccd57926db1ecba9d5fd9c5492c558f31c447 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Sun, 20 Dec 2026 14:05:06 +0100
+Subject: [PATCH 4/5] fix(hip): leave the FP8 LT GEMM out of HIP builds
+
+The path needs cuBLASLt and the CUDA FP8 type, and this card has no FP8 hardware. Nothing in the tree
+calls it, so the honest build is one that does not contain it.
+---
+ engine/src/nemochonk/nc_tc16.cuh | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/engine/src/nemochonk/nc_tc16.cuh b/engine/src/nemochonk/nc_tc16.cuh
+index 233dc073e..f937a1b99 100644
+--- a/engine/src/nemochonk/nc_tc16.cuh
++++ b/engine/src/nemochonk/nc_tc16.cuh
+@@ -1,9 +1,13 @@
+ #pragma once
+ 
+ #include "nc_iq_tables.hpp"
++#if !defined(STRATA_USE_HIP)
+ #include <cublasLt.h>
++#endif
+ #include <cuda_fp16.h>
++#if !defined(STRATA_USE_HIP)
+ #include <cuda_fp8.h>
++#endif
+ #include <cuda_runtime.h>
+ #include <cstdint>
+ #include <unordered_map>
+@@ -1179,6 +1183,8 @@ inline bool launch_tc_prefill_smem(int ggml_type, const void* weights, const voi
+     return false;
+ }
+ 
++// This build has no FP8 hardware and no cuBLASLt, so the FP8 LT GEMM path is not compiled in.
++#if !defined(STRATA_USE_HIP)
+ __global__ void k_f32_to_fp8(const float* __restrict__ in, __nv_fp8_e4m3* __restrict__ out, int64_t n) {
+     int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+     if (i < n) out[i] = __nv_fp8_e4m3(in[i]);
+@@ -1240,4 +1246,5 @@ inline bool fp8_lt_gemm(cublasLtHandle_t lt, void* ws_buf, size_t ws_bytes,
+                           Y_f32, plan.lY, Y_f32, plan.lY, &plan.algo, ws_buf, ws_bytes, s) == CUBLAS_STATUS_SUCCESS;
+ }
+ 
++#endif  // !STRATA_USE_HIP
+ } // namespace strata::nemochonk::tc16
+-- 
+2.56.1
+

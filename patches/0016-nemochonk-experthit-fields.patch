@@ -1,0 +1,41 @@
+From dd5c8eb55cf7c7ce37691f090a555877149069a4 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Sun, 20 Dec 2026 14:05:06 +0100
+Subject: [PATCH 5/5] fix(nemochonk): read ExpertHit fields in the cold-expert
+ PCIe split
+
+cold_pcie holds ExpertHit{tok, slot, wt}, but the sort lambda still spelled the old
+pair<int32_t, float> type and the group builder read .first/.second. The declared parameter type no
+longer matched the container, so the comparison had no viable overload and the TU did not compile.
+---
+ engine/src/nemochonk/nc_engine.cu | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
+index 67227c9cd..0bafdef1a 100644
+--- a/engine/src/nemochonk/nc_engine.cu
++++ b/engine/src/nemochonk/nc_engine.cu
+@@ -4332,8 +4332,7 @@ struct NcEngine::Impl {
+                 size_t n_gpu = (size_t)(frac_sel * (double)plan.cold_pcie.size() + 0.5);
+                 if (frac_sel > 0.0 && n_gpu == 0 && !plan.cold_pcie.empty()) n_gpu = 1;
+                 std::stable_sort(plan.cold_pcie.begin(), plan.cold_pcie.end(),
+-                                 [](const std::pair<int, std::vector<std::pair<int32_t, float>>>& a,
+-                                    const std::pair<int, std::vector<std::pair<int32_t, float>>>& b) {
++                                 [](const auto& a, const auto& b) {
+                                      return a.second.size() > b.second.size();
+                                  });
+                 for (size_t i = n_gpu; i < plan.cold_pcie.size(); ++i) {
+@@ -4353,8 +4352,8 @@ struct NcEngine::Impl {
+                         cg.w2_scale  = m.host_w2_s(e);
+                         cg.count     = c;
+                         for (int k2 = 0; k2 < c; ++k2) {
+-                            cg.token_idx[k2] = cbl[j + k2].first;
+-                            cg.weight[k2]    = cbl[j + k2].second;
++                            cg.token_idx[k2] = cbl[j + k2].tok;
++                            cg.weight[k2]    = cbl[j + k2].wt;
+                         }
+                         plan.cpu_groups.push_back(cg);
+                     }
+-- 
+2.56.1
+
