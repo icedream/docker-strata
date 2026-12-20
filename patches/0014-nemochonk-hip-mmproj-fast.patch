@@ -1,4 +1,4 @@
-From e54cb251f68073fcfaaf4f731c4e4dfe66966b49 Mon Sep 17 00:00:00 2001
+From bdefd1c2b65c5a9586ecd0c7f2e15bd4a29085b8 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Sat, 19 Dec 2026 19:08:48 +0100
 Subject: [PATCH 3/3] fix(hip): compile the fast mmproj path, not only its CPU
@@ -8,9 +8,26 @@ Every device kernel in the Pixtral encoder sits behind `#ifdef __CUDACC__`, whic
 define, so a HIP build takes the whole-image CPU path: a scalar patch convolution, host-side softmax
 with per-tile round trips, and per-GEMM weight reloads.
 ---
- engine/src/nemochonk/nc_mmproj.hpp | 18 +++++++++---------
- 1 file changed, 9 insertions(+), 9 deletions(-)
+ engine/include/strata/hip_compat/cuda_bf16.h |  5 +++++
+ engine/src/nemochonk/nc_mmproj.hpp           | 18 +++++++++---------
+ 2 files changed, 14 insertions(+), 9 deletions(-)
 
+diff --git a/engine/include/strata/hip_compat/cuda_bf16.h b/engine/include/strata/hip_compat/cuda_bf16.h
+index 37c67b65d..8e8f9a469 100644
+--- a/engine/include/strata/hip_compat/cuda_bf16.h
++++ b/engine/include/strata/hip_compat/cuda_bf16.h
+@@ -18,6 +18,11 @@
+ typedef __hip_bfloat16 __nv_bfloat16;
+ typedef __hip_bfloat162 __nv_bfloat162;
+ 
++// HIP spells the round-to-nearest float conversion without the _rn suffix; on AMD it is RN.
++#ifdef __HIPCC__
++__device__ inline __hip_bfloat16 __float2bfloat16_rn(float x) { return __float2bfloat16(x); }
++#endif
++
+ // HIP overloads __ldg for the scalar types it knows, but the NemoChonk kernels also load bf16 through
+ // it (the .strata FWHT path). A plain load is the portable equivalent: this wave has no separate
+ // read-only cache to exploit.
 diff --git a/engine/src/nemochonk/nc_mmproj.hpp b/engine/src/nemochonk/nc_mmproj.hpp
 index a05e4162f..240285577 100644
 --- a/engine/src/nemochonk/nc_mmproj.hpp
