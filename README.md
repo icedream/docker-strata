@@ -28,20 +28,22 @@ format-patch` from the fork branch.
 | `plain` | 2 | built | `-hip-gfx1100` |
 | `looped` | 3 | built | `-looped-hip-gfx1100` |
 | `q4lite` | 11 | not built | `-q4lite-hip-gfx1100` |
-| `nemochonk` | 12 to 16 | not built | `-nemochonk-hip-gfx1100` |
+| `nemochonk` | 12 to 15 | not built | `-nemochonk-hip-gfx1100` |
 
 `nemochonk` is the exception to the "patches onto the pinned release" rule: the NemoChonk engine is not
 upstream yet, so this variant builds the standalone engine from `NEMOCHONK_SHA` in `build.env` and
-applies patches 12 to 16 to it. The main engine's `STRATA_BUILD_NEMOCHONK` requires native CUDA,
+applies patches 12 to 15 to it. The main engine's `STRATA_BUILD_NEMOCHONK` requires native CUDA,
 which is why the AMD path is the standalone project.
 
-Five patches: the image recipe (12), which builds the standalone engine for the card's gfx target and
+Four patches: the image recipe (12), which builds the standalone engine for the card's gfx target and
 carries the terminal/serve tree with the Python dependencies server.py imports; prompt-prefix reuse as
 opt-in (13) because the snapshots it restores are not provably the caller's own state; the Pixtral
-encoder compiled for HIP instead of falling back to its CPU path (14); the FP8 LT GEMM left out of HIP
-builds, where it needs cuBLASLt and hardware this card does not have (15); and the cold-expert PCIe
-split reading `ExpertHit` fields rather than the pair it used to be (16), which stopped the tree
-compiling at all.
+encoder compiled for HIP instead of falling back to its CPU path (14); and the FP8 LT GEMM left out of
+HIP builds, where it needs cuBLASLt and hardware this card does not have (15).
+
+Everything else this variant needed has gone upstream: the HIP compatibility layer, the bf16 `__ldg`
+and `__float2bfloat16_rn` spellings, the vision encode cache, and the cold-expert PCIe split's
+`ExpertHit` fields.
 
 The vision encode cache is not here because upstream has it (`--image-cache-mib`, keyed on a content
 hash and refusing to cache a shrunk encode).

@@ -1,14 +1,31 @@
-From 912ccd57926db1ecba9d5fd9c5492c558f31c447 Mon Sep 17 00:00:00 2001
+From 5616da66f14252f510adb44066c3fa5f4d573fc5 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Sun, 20 Dec 2026 14:05:06 +0100
-Subject: [PATCH 4/5] fix(hip): leave the FP8 LT GEMM out of HIP builds
+Subject: [PATCH 4/4] fix(hip): leave the FP8 LT GEMM out of HIP builds
 
 The path needs cuBLASLt and the CUDA FP8 type, and this card has no FP8 hardware. Nothing in the tree
 calls it, so the honest build is one that does not contain it.
 ---
- engine/src/nemochonk/nc_tc16.cuh | 7 +++++++
- 1 file changed, 7 insertions(+)
+ engine/include/strata/hip_compat/cuda_bf16.h | 5 -----
+ engine/src/nemochonk/nc_tc16.cuh             | 7 +++++++
+ 2 files changed, 7 insertions(+), 5 deletions(-)
 
+diff --git a/engine/include/strata/hip_compat/cuda_bf16.h b/engine/include/strata/hip_compat/cuda_bf16.h
+index 6e99bfdfa..30489b143 100644
+--- a/engine/include/strata/hip_compat/cuda_bf16.h
++++ b/engine/include/strata/hip_compat/cuda_bf16.h
+@@ -18,11 +18,6 @@
+ typedef __hip_bfloat16 __nv_bfloat16;
+ typedef __hip_bfloat162 __nv_bfloat162;
+ 
+-// HIP spells the round-to-nearest float conversion without the _rn suffix; on AMD it is RN.
+-#ifdef __HIPCC__
+-__device__ inline __hip_bfloat16 __float2bfloat16_rn(float x) { return __float2bfloat16(x); }
+-#endif
+-
+ // HIP overloads __ldg for the scalar types it knows, but the NemoChonk kernels also load bf16 through
+ // it (the .strata FWHT path). A plain load is the portable equivalent: this wave has no separate
+ // read-only cache to exploit.
 diff --git a/engine/src/nemochonk/nc_tc16.cuh b/engine/src/nemochonk/nc_tc16.cuh
 index 233dc073e..f937a1b99 100644
 --- a/engine/src/nemochonk/nc_tc16.cuh
