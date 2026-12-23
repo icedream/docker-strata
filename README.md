@@ -7,11 +7,12 @@ upstream snapshot. The applied tree is the content of the matching `icedream-*` 
 ## Layout
 
 ```
-build.env     pins: upstream repo + release + commit, build flags
+build.env     shared and main-engine pins
+nemochonk.env NemoChonk source repo, ref, and commit
 rocm.env      the ROCm base image, digest-pinned, checked against EXPECTED_HIPBLASLT
 build.sh      variant table + local build entry point
 patches/      0001-*.patch ... applied in numeric order onto the pinned upstream commit
-.github/workflows/build.yml   builds every variant on push and on workflow_dispatch
+.github/workflows/build.yml   builds affected variants on push and selected variants on dispatch
 ```
 
 ## Patch conventions
@@ -31,7 +32,7 @@ format-patch` from the fork branch.
 | `nemochonk` | 12 to 15 | not built | `-nemochonk-hip-gfx1100` |
 
 `nemochonk` is the exception to the "patches onto the pinned release" rule: the NemoChonk engine is not
-upstream yet, so this variant builds the standalone engine from `NEMOCHONK_SHA` in `build.env` and
+upstream yet, so this variant builds the standalone engine from `NEMOCHONK_SHA` in `nemochonk.env` and
 applies patches 12 to 15 to it. The main engine's `STRATA_BUILD_NEMOCHONK` requires native CUDA,
 which is why the AMD path is the standalone project.
 
@@ -81,7 +82,9 @@ session instead of learning the engine flags; it is inert without `--lora`. The 
 
 ## Building
 
-CI builds every variant and pushes to the registry in `build.env` (`ghcr.io/icedream/strata`).
+CI builds affected variants on push and selected variants on workflow_dispatch, pushing to the
+registry in `build.env` (`ghcr.io/icedream/strata`). Manual dispatches require explicit variants and
+an explicit version when pushing images.
 Locally:
 
 ```sh
@@ -93,7 +96,7 @@ Locally:
 
 1. Carry the patch set onto the new release in the fork, as `icedream-<release>` and, when
    applicable, `icedream-<release>-guard`.
-2. Update `build.env` and regenerate the numbered patches from the fork branch; re-check the
-   variant table.
+2. Update `build.env` (and `nemochonk.env` for NemoChonk source changes) and regenerate the numbered
+   patches from the fork branch; re-check the variant table.
 3. Re-check `EXPECTED_HIPBLASLT` against the new base image, and repin the digest if the base
    changed.
