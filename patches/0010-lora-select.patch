@@ -1,4 +1,4 @@
-From 0bd454d7d1f6044d2412e171e8dbe5e755642392 Mon Sep 17 00:00:00 2001
+From 89052ffdf81ec6bd0f8cc3bd7dcb7ac0f6ac966b Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Tue, 15 Dec 2026 09:58:17 +0100
 Subject: [PATCH 10/11] lora: select adapters per request over a fixed union of
@@ -464,7 +464,7 @@ index fed615bac..fccb40ea9 100644
      (void) cudaGraphDestroy(graph);
      (void) cudaStreamDestroy(s);
 diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
-index a60847dfb..37827bc90 100644
+index 550eed547..b96f79b61 100644
 --- a/engine/src/program/generate.cpp
 +++ b/engine/src/program/generate.cpp
 @@ -1472,8 +1472,11 @@ struct Options {
@@ -653,7 +653,7 @@ index a60847dfb..37827bc90 100644
              }
          }
          else if (a == "--control-vector-layer-range") {
-@@ -16965,7 +17057,8 @@ int main(int argc, char** argv) {
+@@ -17010,7 +17102,8 @@ int main(int argc, char** argv) {
              strata::kernels::loop_adapter().num_passes, strata::kernels::loop_adapter().cd_omega,
              strata::kernels::loop_adapter().cd_thinking);   // looped execution mode the live session and checkpoints were read with
  #endif
@@ -663,7 +663,7 @@ index a60847dfb..37827bc90 100644
          // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
          // (the snapshots accept a null draft)
          // #3493: no --conversation-cache-mib given: size the cache for agent use from the RAM that is free now that the model is
-@@ -17082,10 +17175,36 @@ int main(int argc, char** argv) {
+@@ -17127,10 +17220,36 @@ int main(int argc, char** argv) {
          // Disk sessions: what a session file is bound to.  The model fingerprint samples every model input this
          // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
          // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
@@ -703,7 +703,7 @@ index a60847dfb..37827bc90 100644
              if (!model_fp) {
                  // what the loaders actually resolved: the CLI inputs, the pack's files and - from the expert source
                  // itself - every file its experts were read from (native_experts.txt can name GGUFs per layer/role)
-@@ -17118,7 +17237,7 @@ int main(int argc, char** argv) {
+@@ -17163,7 +17282,7 @@ int main(int argc, char** argv) {
                      return false;
                  model_fp = fp;
              }
@@ -712,7 +712,7 @@ index a60847dfb..37827bc90 100644
                  strata::core::SessionConfig c;
                  c.engine_version = STRATA_VERSION;
  #if defined(STRATA_USE_HIP)
-@@ -17136,7 +17255,6 @@ int main(int argc, char** argv) {
+@@ -17181,7 +17300,6 @@ int main(int argc, char** argv) {
                            rope_cfg.orig_ctx, rope_cfg.ext_factor, rope_cfg.attn_factor, rope_cfg.beta_fast,
                            rope_cfg.beta_slow};
                  c.cvec = cvec_digest;
@@ -720,7 +720,7 @@ index a60847dfb..37827bc90 100644
                  c.switches = {
                      {"no_ple", o.no_ple}, {"native_bf16", o.native_bf16}, {"native_bf16_extra", o.native_bf16_extra},
                      {"native_ple_key", o.native_ple_key}, {"native_moe_combine", o.native_moe_combine},
-@@ -17157,10 +17275,9 @@ int main(int argc, char** argv) {
+@@ -17202,10 +17320,9 @@ int main(int argc, char** argv) {
                      c.switches.push_back({"loop_core_end", lad.core_end});
                  }
  #endif
@@ -733,7 +733,7 @@ index a60847dfb..37827bc90 100644
              return true;
          };
          // The conversation cache's SSD tier (P2 of the cache admission design; conversation_spill.hpp).  A parked conversation the
-@@ -17203,7 +17320,7 @@ int main(int argc, char** argv) {
+@@ -17248,7 +17365,7 @@ int main(int argc, char** argv) {
                  try {
                      std::string e;
                      strata::core::SessionFileIdentity id;
@@ -742,7 +742,7 @@ index a60847dfb..37827bc90 100644
                      else std::fprintf(stderr, "strata serve: conversation cache: --conversation-spill-persist: the model cannot be fingerprinted (%s); "
                                                "a folder of this process is used\n", e.c_str());
                  } catch (...) {}
-@@ -17242,7 +17359,7 @@ int main(int argc, char** argv) {
+@@ -17287,7 +17404,7 @@ int main(int argc, char** argv) {
                  try {
                      std::string e;
                      strata::core::SessionFileIdentity id;
@@ -751,7 +751,7 @@ index a60847dfb..37827bc90 100644
                          std::fprintf(stderr, "strata serve: conversation cache: no SSD tier from now on: the model cannot be "
                                               "fingerprinted (%s)\n", e.c_str());
                          spill.close();
-@@ -17262,7 +17379,9 @@ int main(int argc, char** argv) {
+@@ -17307,7 +17424,9 @@ int main(int argc, char** argv) {
                  std::string e;
                  uint64_t serial = 0;
                  const auto t0 = Clock::now();
@@ -762,7 +762,7 @@ index a60847dfb..37827bc90 100644
                  const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                  if (ok) {
                      if (const auto en = spill.find(serial)) {
-@@ -17326,7 +17445,7 @@ int main(int argc, char** argv) {
+@@ -17371,7 +17490,7 @@ int main(int argc, char** argv) {
  #ifdef STRATA_WITH_LOOP
              uint64_t loop_key;
  #endif
@@ -771,7 +771,7 @@ index a60847dfb..37827bc90 100644
              strata::core::SessionState& session;          ///< stage 0's
              std::vector<strata::core::SessionState*> stage_sessions;   ///< the later stages', in stage order (stages[k]->dev)
              const strata::core::QsaState* draft0;         ///< the draft layer's K/V saved with stage 0's image (or none)
-@@ -20276,7 +20395,7 @@ int main(int argc, char** argv) {
+@@ -20321,7 +20440,7 @@ int main(int argc, char** argv) {
              int64_t co_until_window = 0;    ///< bounded even when a follower is cancelled
              Clock::time_point co_until_time{};
              bool cvec = true;              ///< the control vector setting `ids` were read with
@@ -780,7 +780,7 @@ index a60847dfb..37827bc90 100644
              bool img = false;              ///< the conversation has pictures (never reused from the slot)
              // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
              // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
-@@ -24002,7 +24121,7 @@ int main(int argc, char** argv) {
+@@ -24047,7 +24166,7 @@ int main(int argc, char** argv) {
                  }
                  strata::core::SessionFileIdentity id;
                  try {
@@ -789,7 +789,7 @@ index a60847dfb..37827bc90 100644
                          refuse(err, strata::core::SessionError::io);
                          continue;
                      }
-@@ -24190,7 +24309,8 @@ int main(int argc, char** argv) {
+@@ -24235,7 +24354,8 @@ int main(int argc, char** argv) {
  #ifdef STRATA_WITH_LOOP
                      loop_key_cached = image.loop_key;
  #endif
@@ -799,7 +799,7 @@ index a60847dfb..37827bc90 100644
                      live_ok = true;
                      if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
                          nan_flush = false;
-@@ -24247,7 +24367,10 @@ int main(int argc, char** argv) {
+@@ -24292,7 +24412,10 @@ int main(int argc, char** argv) {
              float req_loop_cd_omega = req_la.loaded() ? req_la.cd_omega : 0.0f;
              bool req_loop_cd_thinking = req_la.loaded() ? req_la.cd_thinking : false;
  #endif
@@ -811,7 +811,7 @@ index a60847dfb..37827bc90 100644
              // logprobs=K (0..20): after each "T id" an "LP logprob id:logprob ..." line.
              // -1 (absent) = no LP lines, so a server that never asks sees today's output.
              int req_logprobs = -1;
-@@ -24306,7 +24429,7 @@ int main(int argc, char** argv) {
+@@ -24351,7 +24474,7 @@ int main(int argc, char** argv) {
                      else if (key == "loop_cd_omega") req_loop_cd_omega = fv;
                      else if (key == "loop_cd_thinking") req_loop_cd_thinking = std::atoi(tok.c_str() + eq + 1) != 0;
  #endif
@@ -820,7 +820,7 @@ index a60847dfb..37827bc90 100644
                      else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                      else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
                      else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
-@@ -24605,11 +24728,42 @@ int main(int argc, char** argv) {
+@@ -24650,11 +24773,42 @@ int main(int argc, char** argv) {
              const uint64_t want_loop_key =
                  strata::kernels::loop_cache_key(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking);
  #endif
@@ -868,7 +868,7 @@ index a60847dfb..37827bc90 100644
                  std::fflush(stdout);
                  continue;
              }
-@@ -24953,7 +25107,8 @@ int main(int argc, char** argv) {
+@@ -24998,7 +25152,8 @@ int main(int argc, char** argv) {
                      }
                      std::vector<int32_t> held = std::move(sl.ids);
                      held.resize((size_t) rd_from);
@@ -878,7 +878,7 @@ index a60847dfb..37827bc90 100644
                      sl = BSlot{};
                      sl.pad_bias_free = req_bias.empty();
                      sl.ids = std::move(held);
-@@ -25189,10 +25344,14 @@ int main(int argc, char** argv) {
+@@ -25234,10 +25389,14 @@ int main(int argc, char** argv) {
                          };
                          if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
                                  (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
@@ -895,7 +895,7 @@ index a60847dfb..37827bc90 100644
                      } catch (const std::bad_alloc&) {
                          why = "not enough RAM to read it";
                          spill.drop_serial(sp.serial);
-@@ -25821,6 +25980,21 @@ int main(int argc, char** argv) {
+@@ -25866,6 +26025,21 @@ int main(int argc, char** argv) {
                               std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                               conversations.size(), conversations.bytes());
              }
@@ -917,7 +917,7 @@ index a60847dfb..37827bc90 100644
  #ifdef STRATA_WITH_LOOP
              if (want_cvec != cvec_cached || want_loop_key != loop_key_cached || want_lora != lora_cached) {
  #else
-@@ -25835,7 +26009,7 @@ int main(int argc, char** argv) {
+@@ -25880,7 +26054,7 @@ int main(int argc, char** argv) {
                  lora_cached = want_lora;
              }
              if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
@@ -927,10 +927,10 @@ index a60847dfb..37827bc90 100644
              // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
              auto off_path = [&](const ConvCheckpoint& c) {
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index 860b0f3b1..2564f0b4f 100644
+index 72ff3a854..0e604f22b 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -926,6 +926,17 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
+@@ -940,6 +940,17 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
          env.pop("STRATA_BATCH_TELEMETRY", None)
  
  
@@ -948,7 +948,7 @@ index 860b0f3b1..2564f0b4f 100644
  class StrataEngine:
      """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
      `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
-@@ -1756,10 +1767,15 @@ class StrataEngine:
+@@ -1798,10 +1809,15 @@ class StrataEngine:
          started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
          on = sampling.get("experimental_speed_projection")
          key = f" cvec={int(on)}" if isinstance(on, bool) else ""
@@ -967,16 +967,16 @@ index 860b0f3b1..2564f0b4f 100644
  
      def _send(self, text: str):
          btrace("send>", text[:60])
-@@ -7203,6 +7219,8 @@ class Service:
+@@ -7277,6 +7293,8 @@ class Service:
                                  if last.get("offloaded") is not None and routed else None
                              seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
                              lora_n = (getattr(self.engine, "info", {}) or {}).get("lora", 0)
 +                            # the adapters the request was read with: the selector it sent ("all" when it named none)
 +                            lora_asked = lora_selector(sampling)
-                             if (inkling_images or (hy4_images and getattr(self, "ling32", False))) and not admission_rejected and finish != "cancel":
+                             if (inkling_images or (hy4_images and (getattr(self, "ling32", False) or getattr(self, "nemochonk", False)))) and not admission_rejected and finish != "cancel":
                                  # Inkling's and Ling-3.2-Air's pictures are ONE placeholder id each in `ids`; the engine expands them to the picture's tokens and its DONE line
                                  # counts those (the prompt it really read): that is the prompt_tokens a client is told
-@@ -7211,8 +7229,7 @@ class Service:
+@@ -7285,8 +7303,7 @@ class Service:
                                  "id": request_id,
                                  "projection": (sampling or {}).get("experimental_speed_projection") is not False
                                  if loaded else None,
@@ -987,7 +987,7 @@ index 860b0f3b1..2564f0b4f 100644
                                  "gen": getattr(self.engine, "gen", None),       # #4636: the engine process this record is from
                                  "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
 diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
-index 3de964ef5..24d3aab7b 100644
+index a7e3da6d3..5dfac51f1 100644
 --- a/terminal/serve/server_parts/http_api.py
 +++ b/terminal/serve/server_parts/http_api.py
 @@ -406,9 +406,14 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
