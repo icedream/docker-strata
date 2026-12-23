@@ -1,0 +1,104 @@
+name: image
+run-name: ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      tag:
+        required: true
+        type: string
+      ref:
+        required: true
+        type: string
+      push:
+        required: true
+        type: boolean
+
+concurrency:
+  group: image-${{ inputs.tag }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 240
+    concurrency:
+      group: image-build-queue
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+
+      # The ROCm base plus the build outputs exceed the runner's stock free disk.
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+
+      - name: Read the pins
+        id: pins
+        run: |
+          . ./build.env
+          echo "upstream-repo=${UPSTREAM_REPO#*github.com/}" >> "$GITHUB_OUTPUT"
+          echo "upstream-sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "registry=$REGISTRY" >> "$GITHUB_OUTPUT"
+          echo "release=${UPSTREAM_RELEASE#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ steps.pins.outputs.upstream-repo }}
+          ref: ${{ steps.pins.outputs.upstream-sha }}
+          path: work/strata
+
+      - name: Apply the patches
+        id: patches
+        run: |
+          set -eu
+          n=$( ./build.sh patch-count "${{ inputs.variant }}" )
+          git -C work/strata config user.name "github-actions[bot]"
+          git -C work/strata config user.email "github-actions[bot]@users.noreply.github.com"
+          for p in $( ls patches/*.patch | head -n "$n" ); do
+            git -C work/strata am "$GITHUB_WORKSPACE/$p"
+          done
+          echo "revision=$( git -C work/strata rev-parse HEAD )" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4.4.1
+
+      - uses: docker/login-action@v4.8.0
+        if: ${{ inputs.push }}
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build args
+        id: args
+        run: |
+          args=$( ./build.sh args "${{ inputs.variant }}" "${{ inputs.version }}" "${{ steps.patches.outputs.revision }}" )
+          {
+            echo "args<<EOF"
+            echo "$args"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "tags=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          echo "dockerfile=work/strata/$( ./build.sh dockerfile "${{ inputs.variant }}" )" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/build-push-action@v7.4.0
+        with:
+          context: work/strata
+          file: ${{ steps.args.outputs.dockerfile }}
+          push: ${{ inputs.push }}
+          tags: ${{ steps.args.outputs.tags }}
+          build-args: ${{ steps.args.outputs.args }}

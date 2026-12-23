@@ -19,101 +19,48 @@ on:
       - "build.sh"
 
 concurrency:
-  group: build
-  cancel-in-progress: true
+  group: build-plan
+  queue: max
+  cancel-in-progress: false
 
 permissions:
   contents: read
-  packages: write
+  actions: write
 
 jobs:
-  build:
+  plan:
     runs-on: ubuntu-26.04
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [plain, looped, q4lite]
     steps:
       - uses: actions/checkout@v7.0.1
 
-      # The ROCm base plus the build outputs exceed the runner's stock free disk.
-      - name: Free runner disk
+      - name: Dispatch the image builds
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          IMAGE_REF: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.ref_name }}
+          PUSH_IMAGE: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
-            /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
-
-      - name: Read the pins
-        id: pins
-        run: |
+          set -eu
           . ./build.env
-          echo "upstream-repo=${UPSTREAM_REPO#*github.com/}" >> "$GITHUB_OUTPUT"
-          echo "upstream-sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
-          echo "registry=$REGISTRY" >> "$GITHUB_OUTPUT"
-          echo "release=${UPSTREAM_RELEASE#v}" >> "$GITHUB_OUTPUT"
-
-      - name: Version
-        id: version
-        run: |
-          set -eu
-          v="${{ inputs.version }}"
-          if [ -z "$v" ]; then
-            suffix=$( ./build.sh suffix "${{ matrix.variant }}" )
-            repo=$( sed -n 's/^REGISTRY=//p' build.env )
-            host=${repo%%/*}; path=${repo#*/}
-            tok=$(curl -sS "https://$host/token?scope=repository:$path:pull" | jq -r .token)
-            max=$(curl -sS -H "Authorization: Bearer $tok" "https://$host/v2/$path/tags/list" \
-                  | jq -r '.tags[]?' \
-                  | sed -n "s/^${{ steps.pins.outputs.release }}-icedream\.\([0-9]\+\)${suffix}\$/\1/p" \
-                  | sort -n | tail -1)
-            v="${{ steps.pins.outputs.release }}-icedream.$(( ${max:-0} + 1 ))"
-          fi
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/checkout@v7.0.1
-        with:
-          repository: ${{ steps.pins.outputs.upstream-repo }}
-          ref: ${{ steps.pins.outputs.upstream-sha }}
-          path: work/strata
-
-      - name: Apply the patches
-        id: patches
-        run: |
-          set -eu
-          n=$( ./build.sh patch-count "${{ matrix.variant }}" )
-          git -C work/strata config user.name "github-actions[bot]"
-          git -C work/strata config user.email "github-actions[bot]@users.noreply.github.com"
-          for p in $( ls patches/*.patch | head -n "$n" ); do
-            git -C work/strata am "$GITHUB_WORKSPACE/$p"
+          repo=$REGISTRY
+          release=${UPSTREAM_RELEASE#v}
+          host=${repo%%/*}; path=${repo#*/}
+          tok=$(curl -sS "https://$host/token?scope=repository:$path:pull" | jq -r .token)
+          tags=$(curl -sS -H "Authorization: Bearer $tok" "https://$host/v2/$path/tags/list" | jq -r '.tags[]?')
+          for variant in plain looped q4lite; do
+            suffix=$( ./build.sh suffix "$variant" )
+            v=$REQUESTED_VERSION
+            if [ -z "$v" ]; then
+              max=$(printf '%s\n' "$tags" \
+                    | sed -n "s/^${release}-icedream\.\([0-9]\+\)${suffix}\$/\1/p" \
+                    | sort -n | tail -1)
+              v="${release}-icedream.$(( ${max:-0} + 1 ))"
+            fi
+            tag="$repo:$v$suffix"
+            jq -nc --arg variant "$variant" --arg version "$v" --arg tag "$tag" \
+              --arg ref "$IMAGE_REF" --arg push "$PUSH_IMAGE" \
+              '{variant: $variant, version: $version, tag: $tag, ref: $ref, push: $push}' \
+              | gh workflow run image.yml --ref "$WORKFLOW_REF" --json
           done
-          echo "revision=$( git -C work/strata rev-parse HEAD )" >> "$GITHUB_OUTPUT"
-
-      - uses: docker/setup-buildx-action@v4.4.1
-
-      - uses: docker/login-action@v4.8.0
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build args
-        id: args
-        run: |
-          args=$( ./build.sh args "${{ matrix.variant }}" "${{ steps.version.outputs.version }}" "${{ steps.patches.outputs.revision }}" )
-          {
-            echo "args<<EOF"
-            echo "$args"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-          suffix=$( ./build.sh args "${{ matrix.variant }}" "" "" | sed -n 's/^IMAGE_VERSION=//p' )
-          echo "tags=${{ steps.pins.outputs.registry }}:${{ steps.version.outputs.version }}${suffix}" >> "$GITHUB_OUTPUT"
-          echo "dockerfile=work/strata/$( ./build.sh dockerfile "${{ matrix.variant }}" )" >> "$GITHUB_OUTPUT"
-
-      - uses: docker/build-push-action@v7.4.0
-        with:
-          context: work/strata
-          file: ${{ steps.args.outputs.dockerfile }}
-          push: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
-          tags: ${{ steps.args.outputs.tags }}
-          build-args: ${{ steps.args.outputs.args }}
