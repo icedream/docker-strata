@@ -1,4 +1,4 @@
-From 89052ffdf81ec6bd0f8cc3bd7dcb7ac0f6ac966b Mon Sep 17 00:00:00 2001
+From 2a5c042630c0534ea365794aaaa775e28b36cc40 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Tue, 15 Dec 2026 09:58:17 +0100
 Subject: [PATCH 10/11] lora: select adapters per request over a fixed union of
@@ -927,10 +927,10 @@ index 550eed547..b96f79b61 100644
              // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
              auto off_path = [&](const ConvCheckpoint& c) {
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index 72ff3a854..0e604f22b 100644
+index 06f40aa1b..9af450039 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -940,6 +940,17 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
+@@ -941,6 +941,17 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
          env.pop("STRATA_BATCH_TELEMETRY", None)
  
  
@@ -948,7 +948,7 @@ index 72ff3a854..0e604f22b 100644
  class StrataEngine:
      """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
      `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
-@@ -1798,10 +1809,15 @@ class StrataEngine:
+@@ -1799,10 +1810,15 @@ class StrataEngine:
          started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
          on = sampling.get("experimental_speed_projection")
          key = f" cvec={int(on)}" if isinstance(on, bool) else ""
@@ -967,7 +967,7 @@ index 72ff3a854..0e604f22b 100644
  
      def _send(self, text: str):
          btrace("send>", text[:60])
-@@ -7277,6 +7293,8 @@ class Service:
+@@ -7280,6 +7296,8 @@ class Service:
                                  if last.get("offloaded") is not None and routed else None
                              seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
                              lora_n = (getattr(self.engine, "info", {}) or {}).get("lora", 0)
@@ -976,7 +976,7 @@ index 72ff3a854..0e604f22b 100644
                              if (inkling_images or (hy4_images and (getattr(self, "ling32", False) or getattr(self, "nemochonk", False)))) and not admission_rejected and finish != "cancel":
                                  # Inkling's and Ling-3.2-Air's pictures are ONE placeholder id each in `ids`; the engine expands them to the picture's tokens and its DONE line
                                  # counts those (the prompt it really read): that is the prompt_tokens a client is told
-@@ -7285,8 +7303,7 @@ class Service:
+@@ -7288,8 +7306,7 @@ class Service:
                                  "id": request_id,
                                  "projection": (sampling or {}).get("experimental_speed_projection") is not False
                                  if loaded else None,

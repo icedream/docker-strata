@@ -1,4 +1,4 @@
-From c095b5ae0fe4850580252ed50b3d309358aaf341 Mon Sep 17 00:00:00 2001
+From 439daf43982a1d4186893a18adedb304b0789168 Mon Sep 17 00:00:00 2001
 From: moro-mugi <251389679+moro-mugi@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 16:55:18 +0100
 Subject: [PATCH 08/11] lora: load llama.cpp adapter GGUFs and switch them per
@@ -2729,10 +2729,10 @@ index 18a3684b8..ed7a1eca4 100644
                      const ConvCheckpoint* best = nullptr;
                      size_t best_at = 0;   // its place in `checks` (STRATA_SLOT_CKPT_MOVE)
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index a93e10483..72ff3a854 100644
+index 72f685029..06f40aa1b 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -1797,7 +1797,11 @@ class StrataEngine:
+@@ -1798,7 +1798,11 @@ class StrataEngine:
          """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
          started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
          on = sampling.get("experimental_speed_projection")
@@ -2745,7 +2745,7 @@ index a93e10483..72ff3a854 100644
  
      def _send(self, text: str):
          btrace("send>", text[:60])
-@@ -7272,6 +7276,7 @@ class Service:
+@@ -7275,6 +7279,7 @@ class Service:
                              pcie_share = round(last["offloaded"] / routed, 3) \
                                  if last.get("offloaded") is not None and routed else None
                              seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
@@ -2753,7 +2753,7 @@ index a93e10483..72ff3a854 100644
                              if (inkling_images or (hy4_images and (getattr(self, "ling32", False) or getattr(self, "nemochonk", False)))) and not admission_rejected and finish != "cancel":
                                  # Inkling's and Ling-3.2-Air's pictures are ONE placeholder id each in `ids`; the engine expands them to the picture's tokens and its DONE line
                                  # counts those (the prompt it really read): that is the prompt_tokens a client is told
-@@ -7280,6 +7285,8 @@ class Service:
+@@ -7283,6 +7288,8 @@ class Service:
                                  "id": request_id,
                                  "projection": (sampling or {}).get("experimental_speed_projection") is not False
                                  if loaded else None,

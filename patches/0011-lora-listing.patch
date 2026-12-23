@@ -1,4 +1,4 @@
-From 7a0efc5555ea1b0f7fd5a409c70ad9e55e08f43f Mon Sep 17 00:00:00 2001
+From 359e50a057021ee89b41e6de0ca5755987cb9d5b Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Wed, 16 Dec 2026 22:55:00 +0100
 Subject: [PATCH 11/11] serve: list the loaded adapters on /v1/models
@@ -17,7 +17,7 @@ Inert for an engine launched without an adapter: no block is published.
  3 files changed, 82 insertions(+), 1 deletion(-)
 
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index 0e604f22b..e39ba6424 100644
+index 9af450039..39868c63f 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
 @@ -319,6 +319,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file
@@ -28,7 +28,7 @@ index 0e604f22b..e39ba6424 100644
      load_shared_settings,
      model_card_sampling,
      open_server_warning,
-@@ -4781,6 +4782,7 @@ class Service:
+@@ -4782,6 +4783,7 @@ class Service:
          self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
          self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
          self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
@@ -36,7 +36,7 @@ index 0e604f22b..e39ba6424 100644
          self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
          self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
          try:                                          # Inkling: one default thinking budget for every level (STRATA_INKLING_THINKING_BUDGET, tokens, 0 = none); None: by level
-@@ -8547,6 +8549,8 @@ def make_handler(svc: Service):
+@@ -8550,6 +8552,8 @@ def make_handler(svc: Service):
                      if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
                          model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
                          loaded = True
@@ -45,7 +45,7 @@ index 0e604f22b..e39ba6424 100644
                      if svc.aliases:                       # #297: the aliases, and each one listed under its own id
                          model["aliases"] = list(svc.aliases)
                      data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases)]
-@@ -10554,6 +10558,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -10562,6 +10566,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                    sampling_defaults=sampling_defaults,
                    fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
      svc.launch_attestation = launch_attestation
