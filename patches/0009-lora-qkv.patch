@@ -1,7 +1,7 @@
-From 457a67188a6b84b6479511af94e763241ec7cd13 Mon Sep 17 00:00:00 2001
+From c9f2eedad3c9e5637f64a37f5ebf80d260f43f69 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Wed, 9 Dec 2026 16:55:25 +0100
-Subject: [PATCH 09/10] lora: apply adapters to the QSA q/k/v projections
+Subject: [PATCH 09/11] lora: apply adapters to the QSA q/k/v projections
 
 The carried PR adapts only the projections whose output is the layer's residual write. This adds the
 three input projections of the sparse-attention layers, so an adapter trained on q/k/v/o applies
@@ -191,10 +191,10 @@ index 865484be1..b5f585b47 100644
  // ================================ THE DOORBELL ================================
  namespace {}
 diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
-index dc7266357..f3036a9c9 100644
+index fb10888c5..ff48016e0 100644
 --- a/engine/src/core/verify.cpp
 +++ b/engine/src/core/verify.cpp
-@@ -2429,7 +2429,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2475,7 +2475,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                      next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !self_commit &&
  #endif
                                      tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
@@ -203,7 +203,7 @@ index dc7266357..f3036a9c9 100644
                  if (use_mk) {
                      mk_in_graph_ = true;
                      strata::kernels::MkGdnArgs mka;
-@@ -2807,7 +2807,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2853,7 +2853,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
  #ifdef STRATA_WITH_LOOP
                  if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
  #endif
@@ -212,7 +212,7 @@ index dc7266357..f3036a9c9 100644
                  }
              } else {
                  // ======================= QSA =======================
-@@ -2885,7 +2885,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2931,7 +2931,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                  auto try_fuse_qsa_qkv = [&]() {
  #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
  #ifdef STRATA_HAVE_DENSE_I8_TC_MULTI
@@ -224,7 +224,7 @@ index dc7266357..f3036a9c9 100644
                          qsa_qkv_fused = strata::kernels::dense_i8_tc_q8_multi_mmvq(
                              8, xq_, (int) N, n,
                              wq->native_data, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD),
-@@ -2907,6 +2910,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2953,6 +2956,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                      const bool qsa_can_fuse_qkv = !qsa_qkv_fused && qsa_fuse_on && !batch_rec_ && !tree_rec_ && !side_proj &&
                                                    n >= qsa_fuse_min_t && n <= 8 && (N % 512 == 0) &&
                                                    wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8 &&
@@ -234,7 +234,7 @@ index dc7266357..f3036a9c9 100644
                                                    dense_i8_tc_decode_enabled();
  #else
                      const bool qsa_can_fuse_qkv = false;
-@@ -2937,6 +2943,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2983,6 +2989,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                          if (!qsa_qkv_fused)
                              native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
                                          (int) (NH * 2 * HD), n, df_side_[0]);
@@ -244,7 +244,7 @@ index dc7266357..f3036a9c9 100644
                          copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
                                            df_side_[0]);
                          norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
-@@ -3250,6 +3259,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -3300,6 +3309,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                                         qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
                          else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
                                           (int) (NH * 2 * HD), n, ns);
@@ -254,7 +254,7 @@ index dc7266357..f3036a9c9 100644
                      }
  #ifdef STRATA_WITH_LOOP
                      if (has_qsa_l)
-@@ -3324,6 +3336,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -3374,6 +3386,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                  if (!qsa_qkv_fused) {
                      mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
                      mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
@@ -264,7 +264,7 @@ index dc7266357..f3036a9c9 100644
                  }
  #ifdef STRATA_WITH_LOOP
                  if (has_qsa_l) {
-@@ -3740,7 +3755,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -3790,7 +3805,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                      loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
                                    pass, l, LoopTarget::kQsaO, n, cs);
  #endif
@@ -607,10 +607,10 @@ index 2d6c9b4f9..336c2a34b 100644
      if (!strata::kernels::lora_upload(lora_layers, err)) {
          std::fprintf(stderr, "lora_upload: %s\n", err.c_str());
 diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
-index 240e75c8f..03b073583 100644
+index 63efd1610..5e83c5771 100644
 --- a/engine/src/prefill/prefill.cpp
 +++ b/engine/src/prefill/prefill.cpp
-@@ -6224,11 +6224,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+@@ -6305,11 +6305,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                          if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y, gdn_y_bf16 ? m.y_h : nullptr)) return false;
  #ifdef STRATA_WITH_LOOP
                          if (loop_on) strata::kernels::loop_lora_add_f16(m.y_h, (int) (ld_y ? ld_y : ZV), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kGdnOut, (int) T, m.cs);
@@ -624,7 +624,7 @@ index 240e75c8f..03b073583 100644
  #endif
                      ++gdn_index;
                      if (kva_state_only) {
-@@ -6263,6 +6263,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+@@ -6344,6 +6344,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
  #if defined(STRATA_USE_HIP)
                      if (!m.f16_io && m.mixed_bf && qsa_fuse_nr() && !st.kv_rot && !st.kv_hybrid && !st.kv_q4 &&
                          m.Vc == m.Kc + (size_t) m.T * kKvW &&
@@ -633,7 +633,7 @@ index 240e75c8f..03b073583 100644
  #ifdef STRATA_WITH_LOOP
                          !loop_on &&
  #endif
-@@ -6273,16 +6275,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+@@ -6354,16 +6356,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
  #endif
                      if (!kv_cat_done) {
                          if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.mixed_bf)) return false;
@@ -654,7 +654,7 @@ index 240e75c8f..03b073583 100644
  #ifdef STRATA_WITH_LOOP
                      if (loop_on && !kva_state_only) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, kQFull, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
  #endif
-@@ -6670,7 +6676,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+@@ -6751,7 +6757,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
  #ifdef STRATA_WITH_LOOP
                      if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
  #endif
@@ -663,7 +663,7 @@ index 240e75c8f..03b073583 100644
                      ++qsa_index;
                      if (!kv_prefetch_after(l + 1, qsa_index)) return false;
                  } else {
-@@ -11289,7 +11295,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+@@ -11466,7 +11472,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                              gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
                          pt.mark(kPfGdnOut, cs);
                          if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, 0, gdn_y_bf16 ? m.y_h : nullptr)) return false;
@@ -672,7 +672,7 @@ index 240e75c8f..03b073583 100644
                          ++gdn_index;
                      } else if (half == 0) {
                          // ======================= QSA (run_impl's, without its debug dumps) =======================
-@@ -11304,8 +11310,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+@@ -11481,8 +11487,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                          if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                          pt.mark(kPfQsa, cs);
                          if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.mixed_bf)) return false;
@@ -684,7 +684,7 @@ index 240e75c8f..03b073583 100644
                          if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                          if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                          if (qsa_fuse_nr()) {
-@@ -11424,7 +11433,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+@@ -11601,7 +11610,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                          pt.mark(kPfQsa, cs);
                          if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
                          if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, 0, qsa_o_bf16 ? m.attn_h : nullptr)) return false;
@@ -694,10 +694,10 @@ index 240e75c8f..03b073583 100644
                      } else {
                          // ======================= the FFN half: router + shared expert now, the experts later =========
 diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
-index 7a4f5c719..e0107ed11 100644
+index 1ce39f9ab..2ea62562a 100644
 --- a/engine/src/program/generate.cpp
 +++ b/engine/src/program/generate.cpp
-@@ -1392,7 +1392,7 @@ struct Options {
+@@ -1465,7 +1465,7 @@ struct Options {
      int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
      int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
  #endif
@@ -706,7 +706,7 @@ index 7a4f5c719..e0107ed11 100644
      /// `--lora-scaled FILE:SCALE` adapter GGUFs, summed.  None by default; --serve switches them per request.
      std::vector<std::pair<std::string, float>> lora_files;
  };
-@@ -1589,7 +1589,8 @@ void usage() {
+@@ -1662,7 +1662,8 @@ void usage() {
                   "  --loop-cd-think-ids START END  <think> and </think> token IDs (default 248068 248069; implies --loop-cd-thinking)\n"
  #endif
                   "  --lora FILE / --lora-scaled FILE:SCALE[,...]  a LoRA adapter GGUF (llama.cpp's format) on the\n"
@@ -716,7 +716,7 @@ index 7a4f5c719..e0107ed11 100644
                   "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                   "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                   "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
-@@ -3150,13 +3151,14 @@ static bool pcie_auto_split_ok() {
+@@ -3223,13 +3224,14 @@ static bool pcie_auto_split_ok() {
  }
  
  // --lora / --lora-scaled: llama.cpp's `llama_adapter_lora_init` for the projections the engine adapts (every
@@ -735,7 +735,7 @@ index 7a4f5c719..e0107ed11 100644
      auto f32_of = [&](const strata::GgufFile& f, const strata::TensorInfo& t, std::vector<float>& out) -> bool {
          const uint8_t* p = f.tensor_data(t);
          out.resize((size_t) t.elements());
-@@ -3209,26 +3211,43 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g,
+@@ -3282,26 +3284,43 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g,
                      return false;
                  }
                  const bool qsa = strata::core::is_qsa_layer(g, l);
@@ -787,7 +787,7 @@ index 7a4f5c719..e0107ed11 100644
                      err = base + ": the summed rank is above " + std::to_string((long long) strata::kernels::kLoraMaxRank);
                      return false;
                  }
-@@ -3239,23 +3258,25 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g,
+@@ -3312,23 +3331,25 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g,
          }
      }
      int covered = 0;

@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 3a24b42fc1d712445f017eee3ee80084ff6dd3a0 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Wed, 16 Dec 2026 22:55:00 +0100
 Subject: [PATCH 11/11] serve: list the loaded adapters on /v1/models
@@ -11,11 +11,16 @@ are the file basenames when no `--lora-tag` follows a file, exactly as the engin
 
 Inert for an engine launched without an adapter: no block is published.
 ---
+ terminal/serve/server.py                |  5 +++
+ terminal/serve/server_parts/http_api.py | 30 ++++++++++++++++
+ terminal/serve/test_server.py           | 48 ++++++++++++++++++++++++-
+ 3 files changed, 82 insertions(+), 1 deletion(-)
+
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index 1091a016c..070e9a8f8 100644
+index 00d4cac49..202b1c4f9 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -290,6 +290,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file
+@@ -295,6 +295,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file
      matched_key,
      lift_reasoning_effort_arg,
      linux_desktop,
@@ -23,7 +28,7 @@ index 1091a016c..070e9a8f8 100644
      load_shared_settings,
      model_card_sampling,
      open_server_warning,
-@@ -4573,6 +4574,7 @@ class Service:
+@@ -4716,6 +4717,7 @@ class Service:
          self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
          self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
          self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
@@ -31,7 +36,7 @@ index 1091a016c..070e9a8f8 100644
          self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
          self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
          try:                                          # Inkling: one default thinking budget for every level (STRATA_INKLING_THINKING_BUDGET, tokens, 0 = none); None: by level
-@@ -8278,6 +8280,8 @@ def make_handler(svc: Service):
+@@ -8440,6 +8442,8 @@ def make_handler(svc: Service):
                      if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
                          model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
                          loaded = True
@@ -40,7 +45,7 @@ index 1091a016c..070e9a8f8 100644
                      if svc.aliases:                       # #297: the aliases, and each one listed under its own id
                          model["aliases"] = list(svc.aliases)
                      data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases)]
-@@ -10215,6 +10219,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -10395,6 +10399,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                    sampling_defaults=sampling_defaults,
                    fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
      svc.launch_attestation = launch_attestation
@@ -49,10 +54,10 @@ index 1091a016c..070e9a8f8 100644
          svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
      svc.offline = a.offline
 diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
-index 47e141f75..70de88e11 100644
+index 24d3aab7b..d846e02f7 100644
 --- a/terminal/serve/server_parts/http_api.py
 +++ b/terminal/serve/server_parts/http_api.py
-@@ -732,6 +732,36 @@ def default_model_name(cfg: dict) -> str:
+@@ -748,6 +748,36 @@ def default_model_name(cfg: dict) -> str:
      return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
  
  
@@ -90,7 +95,7 @@ index 47e141f75..70de88e11 100644
      """The picture reader (vision "exe", "cpu_exe") is written into the run config as an absolute path inside the engine package's folder,
      and that folder is named after the engine version: after an engine update, or in a container made for another card, the path is gone
 diff --git a/terminal/serve/test_server.py b/terminal/serve/test_server.py
-index 4891fa6b6..fa2cb1bf3 100644
+index d8cb95479..0fa7491b4 100644
 --- a/terminal/serve/test_server.py
 +++ b/terminal/serve/test_server.py
 @@ -24,7 +24,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -103,7 +108,7 @@ index 4891fa6b6..fa2cb1bf3 100644
                            prompt_tokens_seen,
                            request_stats, request_timings, serve, start_failure_hint)
  from types import SimpleNamespace  # noqa: E402
-@@ -4185,6 +4186,18 @@ class WebApp(unittest.TestCase):
+@@ -4221,6 +4222,18 @@ class WebApp(unittest.TestCase):
              else:
                  del engine.batch
  
@@ -122,7 +127,7 @@ index 4891fa6b6..fa2cb1bf3 100644
      def test_discovery_needs_the_api_key(self):
          self.svc.api_key = "secret"
          try:
-@@ -4239,6 +4252,39 @@ class WebApp(unittest.TestCase):
+@@ -4275,6 +4288,39 @@ class WebApp(unittest.TestCase):
              self.svc.api_key = ""
  
  
