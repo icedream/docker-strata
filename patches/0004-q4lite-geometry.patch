@@ -1,7 +1,7 @@
-From 44fee8caad77f0eba5ec05170821c8bdbfdce1f5 Mon Sep 17 00:00:00 2001
+From b130a6b25fb83ed4e7c5ed69b1b28e12913603a5 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Fri, 4 Dec 2026 22:25:15 +0100
-Subject: [PATCH 3/5] build(hip): compile the q4_lite geometry for the Qwen4
+Subject: [PATCH 04/11] build(hip): compile the q4_lite geometry for the Qwen4
  GGUF path
 
 0.2.26 ships Qwen4 as its own shape engine: strata-q4-lite for the .strata tiers, and a strata built for
@@ -13,7 +13,7 @@ the plain 0.2.27 image).
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/engine/cmake/strata_geometry.cmake b/engine/cmake/strata_geometry.cmake
-index ac69110ed..7bd8120bd 100644
+index 1ee82de0a..890c7740a 100644
 --- a/engine/cmake/strata_geometry.cmake
 +++ b/engine/cmake/strata_geometry.cmake
 @@ -8,7 +8,7 @@
@@ -25,6 +25,5 @@ index ac69110ed..7bd8120bd 100644
  set(STRATA_GEOMETRY_FILE "" CACHE FILEPATH "a geometry header outside the tree (overrides STRATA_GEOMETRY)")
  
  get_filename_component(_strata_geo_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
--- 
+--
 2.56.1
-

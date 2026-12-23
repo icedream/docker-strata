@@ -1,7 +1,7 @@
-From 5834625612efec2789d8bef9a240f8dc41548509 Mon Sep 17 00:00:00 2001
+From 5a07b76d3e6b94e18d6c5dbf5449a74fbb3930fa Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Fri, 11 Dec 2026 07:33:54 +0100
-Subject: [PATCH 02/10] feat(ple): read a lossless BF16 table with a 6-bit
+Subject: [PATCH 02/11] feat(ple): read a lossless BF16 table with a 6-bit
  exponent plane
 
 BF16-E6 keeps sign and mantissa as one byte a value and the exponent as a 6-bit offset from that row's own minimum: 281 bytes where a BF16 row is 320, 225 where it is 256. tools/ple_bf16_pack.py checks the window over every value it writes, since a code that wrapped decodes to a plausible embedding; the engine trusts the row base the way it trusts a Q8_0 block scale.
@@ -19,10 +19,10 @@ BF16-E6 keeps sign and mantissa as one byte a value and the exponent as a 6-bit 
  create mode 100644 terminal/tools/ple_bf16_pack.py
 
 diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
-index 88cbf0678..e96aed8f0 100644
+index fd09581cf..4c7b74de3 100644
 --- a/engine/CMakeLists.txt
 +++ b/engine/CMakeLists.txt
-@@ -1013,6 +1013,9 @@ if(STRATA_NATIVE_EXPERTS)
+@@ -1038,6 +1038,9 @@ if(STRATA_NATIVE_EXPERTS)
      # #291: the FP8 PLE table (tools/ple_fp8_pack.py) through PleTable vs the checkpoint's own values
      add_executable(ple_fp8_parity src/kernels/ple_fp8_parity.cpp)
      target_link_libraries(ple_fp8_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -842,6 +842,5 @@ index 000000000..2741ab3d9
 +
 +if __name__ == "__main__":
 +    main()
--- 
+--
 2.56.1
-
