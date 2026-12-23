@@ -1,4 +1,4 @@
-From eee779abe57e399b9a11fbdc5ab681c3e39bd4cd Mon Sep 17 00:00:00 2001
+From bc1fff6ccc78c8ad7c0bf579f375460d8a9f908c Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Fri, 11 Dec 2026 07:33:54 +0100
 Subject: [PATCH 02/10] feat(ple): read a lossless BF16 table with a 6-bit
@@ -19,10 +19,10 @@ BF16-E6 keeps sign and mantissa as one byte a value and the exponent as a 6-bit 
  create mode 100644 terminal/tools/ple_bf16_pack.py
 
 diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
-index 36678e34e..1434a5884 100644
+index 8e8f281bb..ad9b74df4 100644
 --- a/engine/CMakeLists.txt
 +++ b/engine/CMakeLists.txt
-@@ -1223,6 +1223,9 @@ if(STRATA_NATIVE_EXPERTS)
+@@ -1236,6 +1236,9 @@ if(STRATA_NATIVE_EXPERTS)
      # #291: the FP8 PLE table (tools/ple_fp8_pack.py) through PleTable vs the checkpoint's own values
      add_executable(ple_fp8_parity src/kernels/ple_fp8_parity.cpp)
      target_link_libraries(ple_fp8_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -103,7 +103,7 @@ index f25369efb..64c64a1e7 100644
      /// Mmap mode only (`--ple-io ram`): lock the whole mapped table in RAM at open, so no SSD read ever sits on
      /// the prompt or token path. Needs RAM for the full table (28.8 GB IQ4_NL, 51.2 GB FP8). mlock on POSIX,
 diff --git a/engine/src/kernels/ngram.cpp b/engine/src/kernels/ngram.cpp
-index ba2483909..c6c245b9c 100644
+index 5a7a01734..601b3274d 100644
 --- a/engine/src/kernels/ngram.cpp
 +++ b/engine/src/kernels/ngram.cpp
 @@ -235,6 +235,25 @@ void bf16_dequant_row(const uint8_t* row, float* out160) {

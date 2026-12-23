@@ -1,4 +1,4 @@
-From 874adcdba97ebf1d6a0cd8265be6a4ee7b283f01 Mon Sep 17 00:00:00 2001
+From 7dbd5debc99b8ee081729f9e7d9270e31bbc9ab8 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Wed, 16 Dec 2026 22:55:00 +0100
 Subject: [PATCH 10/10] serve: list the loaded adapters on /v1/models
@@ -17,7 +17,7 @@ Inert for an engine launched without an adapter: no block is published.
  3 files changed, 82 insertions(+), 1 deletion(-)
 
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index 8250fc42b..1adc01149 100644
+index cba68ca80..bb8f09ddc 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
 @@ -322,6 +322,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file
@@ -28,7 +28,7 @@ index 8250fc42b..1adc01149 100644
      load_shared_settings,
      model_card_sampling,
      open_server_warning,
-@@ -5238,6 +5239,7 @@ class Service:
+@@ -5298,6 +5299,7 @@ class Service:
          self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
          self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
          self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
@@ -36,7 +36,7 @@ index 8250fc42b..1adc01149 100644
          self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
          self.any_model: bool = os.environ.get("STRATA_ANY_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
          self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
-@@ -9459,6 +9461,8 @@ def make_handler(svc: Service):
+@@ -9542,6 +9544,8 @@ def make_handler(svc: Service):
                      if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
                          model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
                          loaded = True
@@ -45,7 +45,7 @@ index 8250fc42b..1adc01149 100644
                      if svc.aliases:                       # #297: the aliases, and each one listed under its own id
                          model["aliases"] = list(svc.aliases)
                      data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases)]
-@@ -11623,6 +11627,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -11741,6 +11745,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                    sampling_defaults=sampling_defaults,
                    fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
      svc.launch_attestation = launch_attestation
@@ -54,10 +54,10 @@ index 8250fc42b..1adc01149 100644
          svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
      svc.offline = a.offline
 diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
-index 17f1e2b2d..6eeee5045 100644
+index efd657b5e..fba95f2f5 100644
 --- a/terminal/serve/server_parts/http_api.py
 +++ b/terminal/serve/server_parts/http_api.py
-@@ -758,6 +758,36 @@ def default_model_name(cfg: dict) -> str:
+@@ -768,6 +768,36 @@ def default_model_name(cfg: dict) -> str:
      return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
  
  

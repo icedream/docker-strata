@@ -1,4 +1,4 @@
-From b3112ab538410b3e521859eeb6c9a95bcdbf6323 Mon Sep 17 00:00:00 2001
+From 6f6474c40da395c4b5ff8cb1ecaa0335cd0e4d8d Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Tue, 15 Dec 2026 09:58:17 +0100
 Subject: [PATCH 09/10] lora: select adapters per request over a fixed union of
@@ -502,7 +502,7 @@ index fed615bac..fccb40ea9 100644
      (void) cudaGraphDestroy(graph);
      (void) cudaStreamDestroy(s);
 diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
-index 1de410256..99f3af40c 100644
+index b6fa471cb..8b021e585 100644
 --- a/engine/src/program/generate.cpp
 +++ b/engine/src/program/generate.cpp
 @@ -1547,8 +1547,11 @@ struct Options {
@@ -646,7 +646,7 @@ index 1de410256..99f3af40c 100644
      return true;
  }
  
-@@ -4314,6 +4384,12 @@ static bool g_deterministic = false;
+@@ -4320,6 +4390,12 @@ static bool g_deterministic = false;
  // tier on); with the tier frozen (--adapt-every 100000 --adapt-swaps 0) those runs were bit-equal.
  static bool g_repeatable = false;
  
@@ -659,7 +659,7 @@ index 1de410256..99f3af40c 100644
  #if defined(STRATA_USE_HIP) && defined(_WIN32)
  static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
  #else
-@@ -4962,7 +5038,22 @@ int main(int argc, char** argv) {
+@@ -4968,7 +5044,22 @@ int main(int argc, char** argv) {
                  o.cvec_files.push_back({item.substr(0, colon), sc});
              }
          }
@@ -683,7 +683,7 @@ index 1de410256..99f3af40c 100644
          else if (a == "--lora-scaled") {
              // FILE:SCALE, comma-separated; the LAST colon splits (as --control-vector-scaled)
              std::stringstream list(next("--lora-scaled"));
-@@ -4976,6 +5067,7 @@ int main(int argc, char** argv) {
+@@ -4982,6 +5073,7 @@ int main(int argc, char** argv) {
                      return 2;
                  }
                  o.lora_files.push_back({item.substr(0, colon), sc});
@@ -691,7 +691,7 @@ index 1de410256..99f3af40c 100644
              }
          }
          else if (a == "--control-vector-layer-range") {
-@@ -18412,7 +18504,8 @@ int main(int argc, char** argv) {
+@@ -18501,7 +18593,8 @@ int main(int argc, char** argv) {
              strata::kernels::loop_adapter().num_passes, strata::kernels::loop_adapter().cd_omega,
              strata::kernels::loop_adapter().cd_thinking);   // looped execution mode the live session and checkpoints were read with
  #endif
@@ -701,7 +701,7 @@ index 1de410256..99f3af40c 100644
          // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
          // (the snapshots accept a null draft)
          // #3493: no --conversation-cache-mib given: size the cache for agent use from the RAM that is free now that the model is
-@@ -18529,10 +18622,36 @@ int main(int argc, char** argv) {
+@@ -18618,10 +18711,36 @@ int main(int argc, char** argv) {
          // Disk sessions: what a session file is bound to.  The model fingerprint samples every model input this
          // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
          // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
@@ -741,7 +741,7 @@ index 1de410256..99f3af40c 100644
              if (!model_fp) {
                  // what the loaders actually resolved: the CLI inputs, the pack's files and - from the expert source
                  // itself - every file its experts were read from (native_experts.txt can name GGUFs per layer/role)
-@@ -18565,7 +18684,7 @@ int main(int argc, char** argv) {
+@@ -18654,7 +18773,7 @@ int main(int argc, char** argv) {
                      return false;
                  model_fp = fp;
              }
@@ -750,7 +750,7 @@ index 1de410256..99f3af40c 100644
                  strata::core::SessionConfig c;
                  c.engine_version = STRATA_VERSION;
  #if defined(STRATA_USE_HIP)
-@@ -18583,7 +18702,6 @@ int main(int argc, char** argv) {
+@@ -18672,7 +18791,6 @@ int main(int argc, char** argv) {
                            rope_cfg.orig_ctx, rope_cfg.ext_factor, rope_cfg.attn_factor, rope_cfg.beta_fast,
                            rope_cfg.beta_slow};
                  c.cvec = cvec_digest;
@@ -758,7 +758,7 @@ index 1de410256..99f3af40c 100644
                  c.switches = {
                      {"no_ple", o.no_ple}, {"native_bf16", o.native_bf16}, {"native_bf16_extra", o.native_bf16_extra},
                      {"native_ple_key", o.native_ple_key}, {"native_moe_combine", o.native_moe_combine},
-@@ -18604,10 +18722,9 @@ int main(int argc, char** argv) {
+@@ -18693,10 +18811,9 @@ int main(int argc, char** argv) {
                      c.switches.push_back({"loop_core_end", lad.core_end});
                  }
  #endif
@@ -771,7 +771,7 @@ index 1de410256..99f3af40c 100644
              return true;
          };
          // The conversation cache's SSD tier (P2 of the cache admission design; conversation_spill.hpp).  A parked conversation the
-@@ -18650,7 +18767,7 @@ int main(int argc, char** argv) {
+@@ -18739,7 +18856,7 @@ int main(int argc, char** argv) {
                  try {
                      std::string e;
                      strata::core::SessionFileIdentity id;
@@ -780,7 +780,7 @@ index 1de410256..99f3af40c 100644
                      else std::fprintf(stderr, "strata serve: conversation cache: --conversation-spill-persist: the model cannot be fingerprinted (%s); "
                                                "a folder of this process is used\n", e.c_str());
                  } catch (...) {}
-@@ -18689,7 +18806,7 @@ int main(int argc, char** argv) {
+@@ -18778,7 +18895,7 @@ int main(int argc, char** argv) {
                  try {
                      std::string e;
                      strata::core::SessionFileIdentity id;
@@ -789,7 +789,7 @@ index 1de410256..99f3af40c 100644
                          std::fprintf(stderr, "strata serve: conversation cache: no SSD tier from now on: the model cannot be "
                                               "fingerprinted (%s)\n", e.c_str());
                          spill.close();
-@@ -18709,7 +18826,9 @@ int main(int argc, char** argv) {
+@@ -18798,7 +18915,9 @@ int main(int argc, char** argv) {
                  std::string e;
                  uint64_t serial = 0;
                  const auto t0 = Clock::now();
@@ -800,7 +800,7 @@ index 1de410256..99f3af40c 100644
                  const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                  if (ok) {
                      if (const auto en = spill.find(serial)) {
-@@ -18875,7 +18994,7 @@ int main(int argc, char** argv) {
+@@ -18964,7 +19083,7 @@ int main(int argc, char** argv) {
  #ifdef STRATA_WITH_LOOP
              uint64_t loop_key;
  #endif
@@ -809,7 +809,7 @@ index 1de410256..99f3af40c 100644
              strata::core::SessionState& session;          ///< stage 0's
              std::vector<strata::core::SessionState*> stage_sessions;   ///< the later stages', in stage order (stages[k]->dev)
              const strata::core::QsaState* draft0;         ///< the draft layer's K/V saved with stage 0's image (or none)
-@@ -22392,7 +22511,7 @@ int main(int argc, char** argv) {
+@@ -22481,7 +22600,7 @@ int main(int argc, char** argv) {
              int64_t co_until_window = 0;    ///< bounded even when a follower is cancelled
              Clock::time_point co_until_time{};
              bool cvec = true;              ///< the control vector setting `ids` were read with
@@ -818,7 +818,7 @@ index 1de410256..99f3af40c 100644
              bool img = false;              ///< the conversation has pictures (never reused from the slot)
              // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
              // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
-@@ -26900,7 +27019,7 @@ int main(int argc, char** argv) {
+@@ -27018,7 +27137,7 @@ int main(int argc, char** argv) {
                  }
                  strata::core::SessionFileIdentity id;
                  try {
@@ -827,7 +827,7 @@ index 1de410256..99f3af40c 100644
                          refuse(err, strata::core::SessionError::io);
                          continue;
                      }
-@@ -27089,7 +27208,8 @@ int main(int argc, char** argv) {
+@@ -27207,7 +27326,8 @@ int main(int argc, char** argv) {
  #ifdef STRATA_WITH_LOOP
                      loop_key_cached = image.loop_key;
  #endif
@@ -837,7 +837,7 @@ index 1de410256..99f3af40c 100644
                      live_ok = true;
                      if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
                          nan_flush = false;
-@@ -27146,7 +27266,10 @@ int main(int argc, char** argv) {
+@@ -27264,7 +27384,10 @@ int main(int argc, char** argv) {
              float req_loop_cd_omega = req_la.loaded() ? req_la.cd_omega : 0.0f;
              bool req_loop_cd_thinking = req_la.loaded() ? req_la.cd_thinking : false;
  #endif
@@ -849,7 +849,7 @@ index 1de410256..99f3af40c 100644
              // logprobs=K (0..20): after each "T id" an "LP logprob id:logprob ..." line.
              // -1 (absent) = no LP lines, so a server that never asks sees today's output.
              int req_logprobs = -1;
-@@ -27206,7 +27329,7 @@ int main(int argc, char** argv) {
+@@ -27324,7 +27447,7 @@ int main(int argc, char** argv) {
                      else if (key == "loop_cd_omega") req_loop_cd_omega = fv;
                      else if (key == "loop_cd_thinking") req_loop_cd_thinking = std::atoi(tok.c_str() + eq + 1) != 0;
  #endif
@@ -858,7 +858,7 @@ index 1de410256..99f3af40c 100644
                      else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                      else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
                      else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
-@@ -27514,11 +27637,42 @@ int main(int argc, char** argv) {
+@@ -27632,11 +27755,42 @@ int main(int argc, char** argv) {
              const uint64_t want_loop_key =
                  strata::kernels::loop_cache_key(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking);
  #endif
@@ -906,7 +906,7 @@ index 1de410256..99f3af40c 100644
                  std::fflush(stdout);
                  continue;
              }
-@@ -27880,7 +28034,8 @@ int main(int argc, char** argv) {
+@@ -27998,7 +28152,8 @@ int main(int argc, char** argv) {
                      }
                      std::vector<int32_t> held = std::move(sl.ids);
                      held.resize((size_t) rd_from);
@@ -916,7 +916,7 @@ index 1de410256..99f3af40c 100644
                      sl = BSlot{};
                      sl.pad_bias_free = req_bias.empty();
                      sl.ids = std::move(held);
-@@ -28217,9 +28372,12 @@ int main(int argc, char** argv) {
+@@ -28335,9 +28490,12 @@ int main(int argc, char** argv) {
                          bool ram_short = false;
                          if (strata::core::conversation_session_read_limits(limits, active_ss(0), g, use_mtp ? &active_mtp().kv_state() : nullptr,
                                  (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
@@ -931,7 +931,7 @@ index 1de410256..99f3af40c 100644
                              spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
                          else if (spill.persistent())
                              why += "; kept on the SSD tier for a later request";
-@@ -29035,6 +29193,21 @@ int main(int argc, char** argv) {
+@@ -29153,6 +29311,21 @@ int main(int argc, char** argv) {
                               std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                               conversations.size(), conversations.bytes());
              }
@@ -953,7 +953,7 @@ index 1de410256..99f3af40c 100644
  #ifdef STRATA_WITH_LOOP
              if (want_cvec != cvec_cached || want_loop_key != loop_key_cached || want_lora != lora_cached) {
  #else
-@@ -29049,7 +29222,7 @@ int main(int argc, char** argv) {
+@@ -29167,7 +29340,7 @@ int main(int argc, char** argv) {
                  lora_cached = want_lora;
              }
              if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
@@ -963,10 +963,10 @@ index 1de410256..99f3af40c 100644
              // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
              auto off_path = [&](const ConvCheckpoint& c) {
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index ddfd95bb8..8250fc42b 100644
+index b2306c19e..cba68ca80 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -1000,6 +1000,17 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
+@@ -1041,6 +1041,17 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
          env.pop("STRATA_BATCH_TELEMETRY", None)
  
  
@@ -984,7 +984,7 @@ index ddfd95bb8..8250fc42b 100644
  class StrataEngine:
      """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
      `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
-@@ -1892,10 +1903,15 @@ class StrataEngine:
+@@ -1934,10 +1945,15 @@ class StrataEngine:
          started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
          on = sampling.get("experimental_speed_projection")
          key = f" cvec={int(on)}" if isinstance(on, bool) else ""
@@ -1003,7 +1003,7 @@ index ddfd95bb8..8250fc42b 100644
  
      def _send(self, text: str):
          btrace("send>", text[:60])
-@@ -8162,6 +8178,8 @@ class Service:
+@@ -8245,6 +8261,8 @@ class Service:
                                  if last.get("offloaded") is not None and routed else None
                              seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
                              lora_n = (getattr(self.engine, "info", {}) or {}).get("lora", 0)
@@ -1012,7 +1012,7 @@ index ddfd95bb8..8250fc42b 100644
                              if (inkling_images or (hy4_images and (getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or getattr(self, "muse", False)))) and not admission_rejected and finish != "cancel":
                                  # Inkling's and Ling-3.2-Air's pictures are ONE placeholder id each in `ids`; the engine expands them to the picture's tokens and its DONE line
                                  # counts those (the prompt it really read): that is the prompt_tokens a client is told
-@@ -8170,8 +8188,7 @@ class Service:
+@@ -8253,8 +8271,7 @@ class Service:
                                  "id": request_id,
                                  "projection": (sampling or {}).get("experimental_speed_projection") is not False
                                  if loaded else None,
@@ -1023,7 +1023,7 @@ index ddfd95bb8..8250fc42b 100644
                                  "gen": getattr(self.engine, "gen", None),       # #4636: the engine process this record is from
                                  "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
 diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
-index 3c158419f..17f1e2b2d 100644
+index 71f203fd8..efd657b5e 100644
 --- a/terminal/serve/server_parts/http_api.py
 +++ b/terminal/serve/server_parts/http_api.py
 @@ -413,9 +413,14 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
