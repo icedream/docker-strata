@@ -1,4 +1,4 @@
-From 0c3c81c441184250ee62f8b06599b99dec7962b0 Mon Sep 17 00:00:00 2001
+From 7af04da9a4c01b1c355d3e81b802beefa3f01471 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Fri, 4 Dec 2026 22:08:25 +0100
 Subject: [PATCH 01/10] build(hip): carry the site's HIP image recipe onto

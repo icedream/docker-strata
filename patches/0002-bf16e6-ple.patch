@@ -1,4 +1,4 @@
-From 6f05950bcaa171188db6b05e9c3712c970308ace Mon Sep 17 00:00:00 2001
+From ea8f6ece4f45efdcdafe60adf9a7b1fe6134cb32 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Fri, 11 Dec 2026 07:33:54 +0100
 Subject: [PATCH 02/10] feat(ple): read a lossless BF16 table with a 6-bit

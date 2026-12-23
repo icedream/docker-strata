@@ -1,4 +1,4 @@
-From 219968de91ade9a71a33cb3984dbeedba68b018c Mon Sep 17 00:00:00 2001
+From 156939183e810d0da2394055949b59a06b9c46c2 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Tue, 15 Dec 2026 09:58:17 +0100
 Subject: [PATCH 09/10] lora: select adapters per request over a fixed union of
@@ -13,11 +13,11 @@ Subject: [PATCH 09/10] lora: select adapters per request over a fixed union of
  engine/src/core/conversation_file.cpp         |   6 +-
  engine/src/kernels/cuda/lora.cu               |  51 ++++
  engine/src/kernels/lora_parity.cpp            |  51 ++++
- engine/src/program/generate.cpp               | 241 +++++++++++++++---
+ engine/src/program/generate.cpp               | 245 +++++++++++++++---
  terminal/serve/server.py                      |  27 +-
  terminal/serve/server_parts/http_api.py       |  17 +-
  terminal/serve/test_server.py                 |   5 +-
- 12 files changed, 413 insertions(+), 84 deletions(-)
+ 12 files changed, 415 insertions(+), 86 deletions(-)
 
 diff --git a/engine/include/strata/core/conversation_cache.hpp b/engine/include/strata/core/conversation_cache.hpp
 index 52924f249..1b24a39b7 100644
@@ -502,7 +502,7 @@ index fed615bac..fccb40ea9 100644
      (void) cudaGraphDestroy(graph);
      (void) cudaStreamDestroy(s);
 diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
-index b6fa471cb..8b021e585 100644
+index b6fa471cb..2802ddcac 100644
 --- a/engine/src/program/generate.cpp
 +++ b/engine/src/program/generate.cpp
 @@ -1547,8 +1547,11 @@ struct Options {
@@ -809,6 +809,18 @@ index b6fa471cb..8b021e585 100644
              strata::core::SessionState& session;          ///< stage 0's
              std::vector<strata::core::SessionState*> stage_sessions;   ///< the later stages', in stage order (stages[k]->dev)
              const strata::core::QsaState* draft0;         ///< the draft layer's K/V saved with stage 0's image (or none)
+@@ -19438,9 +19557,9 @@ int main(int argc, char** argv) {
+                 if (spill_held_key(key) || spill_failed.count(key)) return false;
+                 const size_t n_st = stages.size();
+ #ifdef STRATA_WITH_LOOP
+-                ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, ss, {},
++                ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, lora_cached, ss, {},
+ #else
+-                ParkSource src{live, live_imgs, checks, cvec_cached, ss, {},
++                ParkSource src{live, live_imgs, checks, cvec_cached, lora_cached, ss, {},
+ #endif
+                                (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
+                                use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, false,
 @@ -22481,7 +22600,7 @@ int main(int argc, char** argv) {
              int64_t co_until_window = 0;    ///< bounded even when a follower is cancelled
              Clock::time_point co_until_time{};
