@@ -19,8 +19,8 @@ patches/      0001-*.patch ... applied in numeric order onto the pinned upstream
 
 One numbered patch per change, applied in numeric order; the count applied selects the variant.
 A patch ported from an upstream PR carries an `Upstream-PR:` trailer with that PR's full URL. A
-patch that is the site's own work carries no trailer at all. Generate new patches with `git
-format-patch` from the fork branch.
+patch that is the site's own work carries no trailer at all. Patches already covered upstream are
+dropped. Generate new patches with `git format-patch` from the fork branch.
 
 ## Variants
 
@@ -31,54 +31,41 @@ format-patch` from the fork branch.
 | `q4lite` | 11 | not built | `-q4lite-hip-gfx1100` |
 | `nemochonk` | 12 to 15 | not built | `-nemochonk-hip-gfx1100` |
 
-`nemochonk` is the exception to the "patches onto the pinned release" rule: the NemoChonk engine is not
-upstream yet, so this variant builds the standalone engine from `NEMOCHONK_SHA` in `nemochonk.env` and
-applies patches 12 to 15 to it. The main engine's `STRATA_BUILD_NEMOCHONK` requires native CUDA,
-which is why the AMD path is the standalone project.
+`nemochonk` builds the standalone engine from `nemochonk.env` and applies patches 12 to 15. The main
+engine's `STRATA_BUILD_NEMOCHONK` requires native CUDA, so AMD uses the standalone project
+([engine PR #10138][pr10138]). GPU arbitration stays in the pool's `wait-for-vram` helper, not in
+these patches.
 
-Four patches: the image recipe (12), which builds the standalone engine for the card's gfx target and
-carries the terminal/serve tree with the Python dependencies server.py imports; prompt-prefix reuse as
-opt-in (13) because the snapshots it restores are not provably the caller's own state; the Pixtral
-encoder compiled for HIP instead of falling back to its CPU path (14); and the FP8 LT GEMM left out of
-HIP builds, where it needs cuBLASLt and hardware this card does not have (15).
+## Patch index
 
-Everything else this variant needed has gone upstream: the HIP compatibility layer, the bf16 `__ldg`
-and `__float2bfloat16_rn` spellings, the vision encode cache, and the cold-expert PCIe split's
-`ExpertHit` fields.
+| Patch | Purpose | Source |
+| --- | --- | --- |
+| [0001](patches/0001-hip-image-recipe.patch) | HIP image and entrypoint recipe | Site-specific |
+| [0002](patches/0002-bf16e6-ple.patch) | Lossless BF16e6 PLE tables | Site-specific |
+| [0003](patches/0003-looped-core.patch) | Looped core for `flash_next` geometry | [PR #7673][pr7673] |
+| [0004](patches/0004-q4lite-geometry.patch) | `q4_lite` geometry for Qwen4 GGUFs | Site-specific |
+| [0005](patches/0005-tool-loop-guard.patch) | Stop repeated no-progress tool loops | [PR #963][pr963] |
+| [0006](patches/0006-i-quant-int8-downs.patch) | Int8 prompt kernels for i-quant downs | [PR #8473][pr8473] |
+| [0007](patches/0007-dequant-wide.patch) | Wide HIP dequant and `Q8_0` vectorization | [PR #8430][pr8430] |
+| [0008](patches/0008-lora-adapter.patch) | Load and switch LoRA adapter GGUFs | [PR #3267][pr3267] |
+| [0009](patches/0009-lora-qkv.patch) | Apply LoRA to QSA q/k/v projections | Site extension of [PR #3267][pr3267] |
+| [0010](patches/0010-lora-select.patch) | Select LoRA adapters per request | Site-specific |
+| [0011](patches/0011-lora-listing.patch) | Publish loaded adapters on `/v1/models` | Site-specific |
+| [0012](patches/0012-nemochonk-image.patch) | NemoChonk HIP image recipe | Site-specific |
+| [0013](patches/0013-nemochonk-prefix-cache-opt-in.patch) | Make prompt-prefix reuse opt-in | Site-specific |
+| [0014](patches/0014-nemochonk-hip-mmproj-fast.patch) | Fast Pixtral mmproj path on HIP | Site-specific |
+| [0015](patches/0015-nemochonk-hip-fp8-guard.patch) | Exclude FP8 LT GEMM from HIP builds | Site-specific |
 
-The vision encode cache is not here because upstream has it (`--image-cache-mib`, keyed on a content
-hash and refusing to cache a shrunk encode).
+Patch numbers link to the full rationale and adaptation history. `Site-specific` means the patch has
+no `Upstream-PR` trailer. Looping, the tool-loop guard, and LoRA kernels are inert unless enabled by
+their build flag, run setting, or adapter.
 
-Patches that used to be here were dropped once upstream covered them: the HIP compatibility layer,
-and a guard for the MTP verify rollback. Both compiled and behaved the same without them on the
-pinned tree, so carrying them only put something between us and the next rebase.
-
-What those five patches carry, beyond the HIP shims that make the engine compile at all (12) and the
-image recipe (13): a rejected draft can no longer be rolled back from GDP history that outlives a
-reset (14), prompt-prefix reuse is opt-in because the snapshots it restores are not provably the
-caller's own state (15), and `wait-for-vram` holds a member's boot until the driver reports room on
-the card, since a drained Pod does not mean released VRAM (16).
-
-The plain image is a `flash_next` geometry build and refuses the Qwen4 GGUF packs; patch 2 adds the
-`bf16e6` n-gram table format, which sits second so every variant reads those tables (one byte a value
-for sign and mantissa, six bits for the exponent, written by
-`terminal/tools/ple_bf16_pack.py`), patch 3 compiles the looped-core adapter (`--loop-adapter`) into
-that geometry, patch 4 switches the compiled geometry to `q4_lite`, patch 5 adds the serve guard
-ported from the PR named in its trailer, patch 6 adds the int8 prompt kernels for i-quant down
-projections (upstream #8473), which a mixed-type pack needs to read its prompts at full speed, and
-patch 7 switches the HIP dequant kernels to the wide form and vectorizes the packed Q8_0 path
-(upstream #8430). Patches 8 and 9 add LoRA adapter loading: 8 is upstream #3267, which adapts the
-projections that write the residual, and 9 extends it to the sparse-attention layers' q, k and v
-projections. Patch 10 lets a request pick which of the loaded adapters it runs under
-(`lora=all|none|TAG[,TAG]`): the tables are installed once as the union of every `--lora` file, and a
-selection zeroes the rank blocks of the files it leaves out, because the captured graphs hold the
-tables' addresses, coverage and launch geometry. The loop hook
-is inert unless the build sets `BUILD_LOOP=1`, the guard is inert unless a run config sets
-`tool_loop_max_repeats`, and an adapter only costs kernels when one is loaded and covers a
-projection, so one `q4lite` image serves every Qwen4 pack. Patch 11 publishes the loaded adapters
-on `/v1/models` (`params.lora`: the tags and the default selection), so a client can offer them per
-session instead of learning the engine flags; it is inert without `--lora`. The former
-`q4lite-guard` suffix is gone.
+[pr963]: https://github.com/Niko1221/Strata/pull/963
+[pr3267]: https://github.com/Niko1221/Strata/pull/3267
+[pr7673]: https://github.com/Niko1221/Strata/pull/7673
+[pr8430]: https://github.com/Niko1221/Strata/pull/8430
+[pr8473]: https://github.com/Niko1221/Strata/pull/8473
+[pr10138]: https://github.com/Niko1221/Strata/pull/10138
 
 ## Building
 
