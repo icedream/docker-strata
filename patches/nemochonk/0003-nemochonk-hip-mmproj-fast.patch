@@ -1,0 +1,118 @@
+From 1a75fdf485722161122662573c2d7fa29d64da90 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Sat, 19 Dec 2026 19:08:48 +0100
+Subject: [PATCH 3/4] fix(hip): compile the fast mmproj path, not only its CPU
+ fallback
+
+Every device kernel in the Pixtral encoder sits behind `#ifdef __CUDACC__`, which hipcc does not
+define, so a HIP build takes the whole-image CPU path: a scalar patch convolution, host-side softmax
+with per-tile round trips, and per-GEMM weight reloads.
+---
+ engine/include/strata/hip_compat/cuda_bf16.h |  5 +++++
+ engine/src/nemochonk/nc_mmproj.hpp           | 18 +++++++++---------
+ 2 files changed, 14 insertions(+), 9 deletions(-)
+
+diff --git a/engine/include/strata/hip_compat/cuda_bf16.h b/engine/include/strata/hip_compat/cuda_bf16.h
+index 30489b143..6e99bfdfa 100644
+--- a/engine/include/strata/hip_compat/cuda_bf16.h
++++ b/engine/include/strata/hip_compat/cuda_bf16.h
+@@ -18,6 +18,11 @@
+ typedef __hip_bfloat16 __nv_bfloat16;
+ typedef __hip_bfloat162 __nv_bfloat162;
+ 
++// HIP spells the round-to-nearest float conversion without the _rn suffix; on AMD it is RN.
++#ifdef __HIPCC__
++__device__ inline __hip_bfloat16 __float2bfloat16_rn(float x) { return __float2bfloat16(x); }
++#endif
++
+ // HIP overloads __ldg for the scalar types it knows, but the NemoChonk kernels also load bf16 through
+ // it (the .strata FWHT path). A plain load is the portable equivalent: this wave has no separate
+ // read-only cache to exploit.
+diff --git a/engine/src/nemochonk/nc_mmproj.hpp b/engine/src/nemochonk/nc_mmproj.hpp
+index 6b324d73c..5c9ea0fb3 100644
+--- a/engine/src/nemochonk/nc_mmproj.hpp
++++ b/engine/src/nemochonk/nc_mmproj.hpp
+@@ -32,7 +32,7 @@
+ 
+ namespace strata::nemochonk {
+ 
+-#ifdef __CUDACC__
++#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+ __global__ void k_mmproj_softmax_rows(float* __restrict__ scores, int N, float scale) {
+     const int row = blockIdx.x;
+     float* r = scores + (int64_t)row * N;
+@@ -124,7 +124,7 @@ struct MmGpu {
+     ~MmGpu() { close(); }
+ };
+ 
+-#ifdef __CUDACC__
++#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+ // Keep the CPU dot product order. Each thread owns 2x2 outputs.
+ // Products of binary32 operands are exact in binary64.
+ __global__ void k_mm_dot(const float* a, const float* w, float* out, int rows, int cols, int depth) {
+@@ -546,7 +546,7 @@ public:
+             !gpu.check(cudaDeviceGetAttribute(&cc_major,cudaDevAttrComputeCapabilityMajor,cuda_dev_), "compute capability"))
+             return false;
+         const bool use_bf16_tc = cc_major>=8;
+-#ifdef __CUDACC__
++#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+         const bool fast = use_bf16_tc && H==2048 && F==6144 && P==3072 &&
+                           n_heads==16 && sm==2 && ps==14 && N<=12100;
+ #else
+@@ -629,7 +629,7 @@ public:
+         std::vector<float> rope_cos((size_t)N * hd), rope_sin((size_t)N * hd);
+         build_2d_rope(nh, nw, hd, cfg_.rope_freq_base, rope_cos.data(), rope_sin.data());
+         std::vector<float> x;
+-#ifdef __CUDACC__
++#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+         auto launch = [&](const char* op) { return gpu.check(cudaGetLastError(),op); };
+         auto A=static_cast<MmB*>(d_a), B=static_cast<MmB*>(d_b);
+         auto normalize = [&](const std::vector<float>& w,MmB* result) {
+@@ -766,7 +766,7 @@ public:
+                     wgemm = slot ? d_wb : d_wa;
+                 } else if (!put(d_w,hit->second.bf16,want*2)) return false;
+             } else
+-#ifdef __CUDACC__
++#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+             if (fast) {
+                 auto out=static_cast<MmB*>(d_w);
+                 auto stage=reinterpret_cast<float*>(out+max_w_elems);
+@@ -830,7 +830,7 @@ public:
+         bool ok=true;
+         for (int bi=0; bi<cfg_.block_count && ok; ++bi) {
+             const std::string bp="v.blk."+std::to_string(bi);
+-#ifdef __CUDACC__
++#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+             if (fast) {
+                 auto heads = [&](const char* suffix,float* dst,bool rotate) {
+                     if (!linear(bp+suffix,N,H,H,A,B)) return false;
+@@ -879,7 +879,7 @@ public:
+                              d_qh + qoff, CUDA_R_32F, hd, &beta,
+                              d_scores, CUDA_R_32F, N,
+                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),"attention")) return false;
+-#ifdef __CUDACC__
++#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+                 k_mmproj_softmax_rows<<<QT, 256>>>(d_scores, N, inv_sqrt_d);
+                 if (!launch("softmax")) return false;
+ #else
+@@ -904,7 +904,7 @@ public:
+                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),"attention")) return false;
+               }
+             }
+-#ifdef __CUDACC__
++#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+             if (fast) {
+                 k_mm_flat<<<nhid/256,256>>>(d_oh,A,N);
+                 if (!launch("flatten") || !linear(bp+".attn_out.weight",N,H,H,A,B)) return false;
+@@ -952,7 +952,7 @@ public:
+             const int M = mh * mw;
+             const int merge_in_dim = sm * sm * H;
+             std::vector<float> merged((size_t)M * H, 0.0f);
+-#ifdef __CUDACC__
++#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+             if (fast) {
+                 if (!normalize(mm_input_norm_,nullptr)) return false;
+                 k_mm_cat<<<nhid/256,256>>>(dx,d_qh,nw,nhid);
+-- 
+2.56.1
+

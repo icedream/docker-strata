@@ -3,8 +3,15 @@ name: build
 on:
   workflow_dispatch:
     inputs:
+      variants:
+        description: >-
+          Comma-separated variants: plain,looped,q4lite,nemochonk, or all.
+          Required for manual dispatch; pushes select affected variants.
+        required: false
+        type: string
       version:
-        description: "Image version (default: next <release>-icedream.N for this variant)"
+        description: >-
+          Image version; required for manual dispatches that push images.
         required: false
       push:
         description: "Push to the registry"
@@ -15,6 +22,7 @@ on:
     paths:
       - "patches/**"
       - "build.env"
+      - "nemochonk.env"
       - "rocm.env"
       - "build.sh"
 
@@ -28,7 +36,172 @@ permissions:
   actions: write
 
 jobs:
+  select:
+    runs-on: ubuntu-26.04
+    outputs:
+      variants: ${{ steps.select.outputs.variants }}
+      has_builds: ${{ steps.select.outputs.has_builds }}
+    steps:
+      - name: Check out history for push planning
+        if: github.event_name == 'push'
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Select variants
+        id: select
+        env:
+          REQUESTED_VARIANTS: ${{ inputs.variants }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_IMAGE: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          VALID = ["plain", "looped", "q4lite", "nemochonk"]
+          MAIN = ["plain", "looped", "q4lite"]
+          EVENT = os.environ["EVENT_NAME"]
+
+          def emit(selected, has_builds):
+              ordered = [variant for variant in VALID if variant in set(selected)]
+              variants = ordered if ordered else ["none"]
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write("variants=" + json.dumps(variants, separators=(",", ":")) + "\n")
+                  output.write("has_builds=" + str(has_builds).lower() + "\n")
+              print("selected variants: " + (",".join(ordered) if ordered else "none"))
+              print("has_builds=" + str(has_builds).lower())
+
+          def manual_selection():
+              requested = os.environ.get("REQUESTED_VARIANTS", "").strip()
+              if not requested:
+                  sys.exit("variants is required for manual dispatch; use comma-separated names or all")
+              if (
+                  EVENT == "workflow_dispatch"
+                  and os.environ["PUSH_IMAGE"] == "true"
+                  and not os.environ.get("REQUESTED_VERSION", "").strip()
+              ):
+                  sys.exit("version is required for a manual dispatch that pushes images")
+              if requested == "all":
+                  return VALID
+              parts = [part.strip() for part in requested.split(",")]
+              if "all" in parts:
+                  sys.exit("all cannot be combined with named variants")
+              if any(not part for part in parts):
+                  sys.exit("variants contains an empty name")
+              if len(set(parts)) != len(parts):
+                  sys.exit("variants contains a duplicate")
+              unknown = [part for part in parts if part not in VALID]
+              if unknown:
+                  sys.exit("unknown variants: " + ", ".join(unknown) + "; choose from " + ", ".join(VALID))
+              return parts
+
+          def git_output(*args):
+              result = subprocess.run(["git", *args], text=True, capture_output=True)
+              if result.returncode != 0:
+                  raise RuntimeError(result.stderr.strip() or "git " + " ".join(args))
+              return result.stdout
+
+          def key_variants(key):
+              if key.startswith("NEMOCHONK_"):
+                  return {"nemochonk"}
+              mapping = {
+                  "UPSTREAM_REPO": set(MAIN),
+                  "UPSTREAM_SHA": set(MAIN),
+                  "UPSTREAM_RELEASE": set(VALID),
+                  "REGISTRY": set(VALID),
+                  "HIP_ARCHITECTURES": set(VALID),
+                  "BUILD_VISION": set(VALID),
+                  "LATEST_RELEASE_SEEN": set(),
+              }
+              if key not in mapping:
+                  print("warning: unknown build.env key " + key + "; selecting all variants", file=sys.stderr)
+                  return set(VALID)
+              return mapping[key]
+
+          def path_variants(path):
+              if path == "nemochonk.env":
+                  return {"nemochonk"}
+              if path in ("build.sh", "rocm.env"):
+                  return set(VALID)
+              if path == "build.env":
+                  return set()
+              if path == "Dockerfile.hip":
+                  return set(MAIN)
+              if path == "Dockerfile.nemochonk-hip":
+                  return {"nemochonk"}
+              if path.startswith("patches/nemochonk/"):
+                  match = re.fullmatch(r"patches/nemochonk/(\d{4})-.*\.patch", path)
+                  if match and 1 <= int(match.group(1)) <= 4:
+                      return {"nemochonk"}
+                  print("warning: unrecognised NemoChonk patch path " + path + "; selecting all variants", file=sys.stderr)
+                  return set(VALID)
+              match = re.fullmatch(r"patches/(\d{4})-.*\.patch", path)
+              if match:
+                  number = int(match.group(1))
+                  if 1 <= number <= 2:
+                      return set(MAIN)
+                  if number == 3:
+                      return {"looped", "q4lite"}
+                  if 4 <= number <= 10:
+                      return {"q4lite"}
+              if path.startswith("patches/"):
+                  print("warning: unrecognised patch path " + path + "; selecting all variants", file=sys.stderr)
+                  return set(VALID)
+              return set()
+
+          def push_selection():
+              before = os.environ.get("BEFORE_SHA", "")
+              after = os.environ.get("AFTER_SHA", "")
+              if not before or set(before) == {"0"}:
+                  raise RuntimeError("no usable before revision")
+              for revision in (before, after):
+                  git_output("rev-parse", "--verify", revision + "^{commit}")
+              changed = git_output("diff", "--name-only", before, after, "--").splitlines()
+              selected = set()
+              for path in changed:
+                  selected.update(path_variants(path))
+              if "build.env" in changed:
+                  diff = git_output("diff", "--unified=0", before, after, "--", "build.env")
+                  for line in diff.splitlines():
+                      if line.startswith(("+++", "---")):
+                          continue
+                      if not line.startswith(("+", "-")):
+                          continue
+                      content = line[1:].strip()
+                      if not content or content.startswith("#"):
+                          continue
+                      match = re.match(r"([A-Za-z_][A-Za-z0-9_]*)=", content)
+                      if not match:
+                          print("warning: unparseable build.env line; selecting all variants", file=sys.stderr)
+                          selected.update(VALID)
+                          continue
+                      selected.update(key_variants(match.group(1)))
+              return selected
+
+          try:
+              if EVENT == "push":
+                  selected = push_selection()
+                  has_builds = bool(selected)
+              else:
+                  selected = manual_selection()
+                  has_builds = True
+          except RuntimeError as error:
+              print("warning: " + str(error) + "; selecting all variants", file=sys.stderr)
+              selected = VALID
+              has_builds = True
+
+          emit(selected, has_builds)
+          PY
+
   plan:
+    needs: select
+    if: needs.select.outputs.has_builds == 'true'
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7.0.1
@@ -41,6 +214,7 @@ jobs:
           IMAGE_REF: ${{ github.sha }}
           WORKFLOW_REF: ${{ github.ref_name }}
           PUSH_IMAGE: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
+          SELECTED_VARIANTS: ${{ needs.select.outputs.variants }}
         run: |
           set -eu
           . ./build.env
@@ -49,7 +223,21 @@ jobs:
           host=${repo%%/*}; path=${repo#*/}
           tok=$(curl -sS "https://$host/token?scope=repository:$path:pull" | jq -r .token)
           tags=$(curl -sS -H "Authorization: Bearer $tok" "https://$host/v2/$path/tags/list" | jq -r '.tags[]?')
-          for variant in plain looped q4lite; do
+          selected_file=$(mktemp)
+          trap 'rm -f "$selected_file"' EXIT
+          python3 - "$selected_file" <<'PY'
+          import json
+          import os
+          import sys
+
+          variants = json.loads(os.environ["SELECTED_VARIANTS"])
+          if not variants or "none" in variants:
+              raise SystemExit("no buildable variants selected")
+          with open(sys.argv[1], "w", encoding="utf-8") as output:
+              output.write("\n".join(variants) + "\n")
+          PY
+          while IFS= read -r variant; do
+            [ -n "$variant" ] || continue
             suffix=$( ./build.sh suffix "$variant" )
             v=$REQUESTED_VERSION
             if [ -z "$v" ]; then
@@ -63,4 +251,4 @@ jobs:
               --arg ref "$IMAGE_REF" --arg push "$PUSH_IMAGE" \
               '{variant: $variant, version: $version, tag: $tag, ref: $ref, push: $push}' \
               | gh workflow run image.yml --ref "$WORKFLOW_REF" --json
-          done
+          done < "$selected_file"

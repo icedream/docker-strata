@@ -51,8 +51,10 @@ jobs:
         id: pins
         run: |
           . ./build.env
-          echo "upstream-repo=${UPSTREAM_REPO#*github.com/}" >> "$GITHUB_OUTPUT"
-          echo "upstream-sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          repo=$( ./build.sh repo "${{ inputs.variant }}" )
+          sha=$( ./build.sh sha "${{ inputs.variant }}" )
+          echo "upstream-repo=${repo#*github.com/}" >> "$GITHUB_OUTPUT"
+          echo "upstream-sha=$sha" >> "$GITHUB_OUTPUT"
           echo "registry=$REGISTRY" >> "$GITHUB_OUTPUT"
           echo "release=${UPSTREAM_RELEASE#v}" >> "$GITHUB_OUTPUT"
 
@@ -66,10 +68,12 @@ jobs:
         id: patches
         run: |
           set -eu
-          n=$( ./build.sh patch-count "${{ inputs.variant }}" )
+          dir=$( ./build.sh patch-dir "${{ inputs.variant }}" )
+          set -- $( ./build.sh patch-range "${{ inputs.variant }}" )
+          from=$1; to=$2
           git -C work/strata config user.name "github-actions[bot]"
           git -C work/strata config user.email "github-actions[bot]@users.noreply.github.com"
-          for p in $( ls patches/*.patch | head -n "$n" ); do
+          for p in $( ls "$dir"/*.patch | sed -n "${from},${to}p" ); do
             git -C work/strata am "$GITHUB_WORKSPACE/$p"
           done
           echo "revision=$( git -C work/strata rev-parse HEAD )" >> "$GITHUB_OUTPUT"
