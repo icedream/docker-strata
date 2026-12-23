@@ -1,0 +1,362 @@
+From 4d5d20dfa40a40933142ee2af7a38687d55ccd43 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Wed, 23 Dec 2026 22:34:20 +0100
+Subject: [PATCH] fix(nemochonk): handle malformed tool calls at stop
+
+Adapt PR #11230 to the pre-stream_args dialect.
+Stop returns invalid_tool_call; length and cancel keep the text fallback.
+Upstream-PR: https://github.com/Niko1221/Strata/pull/11230
+---
+ terminal/serve/nemochonk_dialect.py        | 77 ++++++++++++++++------
+ terminal/serve/server.py                   | 19 +++++-
+ terminal/serve/test_nemochonk_dialect.py   | 39 ++++++++++-
+ terminal/serve/test_nemochonk_serve_e2e.py | 21 ++++++
+ 4 files changed, 130 insertions(+), 26 deletions(-)
+
+diff --git a/terminal/serve/nemochonk_dialect.py b/terminal/serve/nemochonk_dialect.py
+index 355d58325..990e72dab 100644
+--- a/terminal/serve/nemochonk_dialect.py
++++ b/terminal/serve/nemochonk_dialect.py
+@@ -23,8 +23,11 @@ What it does NOT do (each is a bug of the community engine's dialect, PR #10138,
+ from __future__ import annotations
+ 
+ import json
++import logging
+ import re
+ 
++LOGGER = logging.getLogger(__name__)
++
+ _ARRAY_OPEN = re.compile(r"\[\s*\{")
+ _ARRAY_WAIT = re.compile(r"\[\s+")
+ THINK, THINK_END = "[THINK]", "[/THINK]"
+@@ -37,6 +40,7 @@ WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.[/T
+ WRAP_UP_SHORT = THINK_END
+ 
+ _NAME_STOPS = (ARGS, CALLS, THINK, THINK_END)
++_BLOCK_TAGS = (CALLS, THINK, THINK_END)      # outside a string, each of them ends an open call
+ 
+ 
+ def _partial_at(buf: str, tags) -> int:
+@@ -60,8 +64,8 @@ def _earliest(buf: str, tags):
+     return best, which
+ 
+ 
+-def _scan_balanced(s: str, open_ch: str, close_ch: str) -> int:
+-    """`s` starts (after whitespace) with `open_ch`: the index just past its matching `close_ch` (strings and escapes respected), -1 while it is not closed yet, -2 when `s` does not start with it."""
++def _scan_balanced(s: str, open_ch: str) -> int:
++    """Return the call's end, the next block tag, -1 while open, or -2 when `open_ch` is absent."""
+     i = 0
+     while i < len(s) and s[i].isspace():
+         i += 1
+@@ -82,14 +86,33 @@ def _scan_balanced(s: str, open_ch: str, close_ch: str) -> int:
+         elif c == '"':
+             in_str = True
+         elif c in "{[":
++            if s.startswith(_BLOCK_TAGS, k):
++                return k
+             depth += 1
+         elif c in "}]":
+             depth -= 1
+             if depth == 0:
+-                return k + 1 if c == close_ch else -2
++                return k + 1
+     return -1
+ 
+ 
++def _read_args(raw: str, cut: bool) -> str | None:
++    """Read a finished argument object, repairing only an unambiguous missing `]` before `}`."""
++    raw = fixed = raw.strip()
++    while True:
++        try:
++            json.loads(fixed)
++        except (ValueError, RecursionError) as e:
++            at = getattr(e, "pos", -1)
++            if cut or fixed[at:at + 1] != "}" or fixed[:at].rstrip().endswith("]"):
++                return None
++            fixed = fixed[:at] + "]" + fixed[at:]
++        else:
++            if fixed != raw:
++                LOGGER.warning("NemoChonk: a list was still open at the end of its object in the arguments of a tool call; closed it")
++            return fixed
++
++
+ def call_text(name: str, args_json: str) -> str:
+     """One whole call in the form OutputParser reads (the arguments as the model's own JSON object).
+     Escape `</` as `\\u003c/` (valid RFC 8259 JSON string escape) so literal `</tool_call>` / `</arguments>` / `</function>` inside argument strings cannot prematurely close the wrapper (PR #10394)."""
+@@ -97,6 +120,10 @@ def call_text(name: str, args_json: str) -> str:
+     return f"<tool_call>\n<function={name.strip()}>\n<arguments>{safe}</arguments>\n</function>\n</tool_call>"
+ 
+ 
++class InvalidToolCallError(ValueError):
++    """A named tool call had unrecoverable JSON arguments at a natural stop."""
++
++
+ class NemochonkDialect:
+     """Stateful: one per reply."""
+ 
+@@ -105,6 +132,9 @@ class NemochonkDialect:
+         self.buf = ""
+         self.name = ""
+         self.calls = 0
++        self.invalid_calls = 0
++        self._held = []
++        self._cut = False            # a cut-off reply is not repaired as though the model had finished it
+         self.max_args_chars = max_args_chars
+         self._call_text = ""         # what the open call has consumed so far, as written (returned as text when it turns out to be no call)
+ 
+@@ -115,12 +145,20 @@ class NemochonkDialect:
+ 
+     def feed_channels(self, text: str = "", final: bool = False, reason=None) -> list[tuple[str, str]]:
+         self.buf += text
++        self._cut = final and reason not in (None, "stop")
+         out: list[tuple[str, str]] = []
+         while True:
+             if not self._step(out, final):
+                 break
+         if final:
+             self._flush(out)
++        if self.invalid_calls:
++            if final and reason == "stop":
++                raise InvalidToolCallError("the model emitted a tool call with malformed JSON arguments")
++            self._held.extend(out)
++            if not final:
++                return []
++            out, self._held = self._held, []
+         return [(k, t) for k, t in out if t]
+ 
+     def feed(self, text: str = "", final: bool = False) -> str:
+@@ -190,8 +228,10 @@ class NemochonkDialect:
+         return False
+ 
+     # ------------------------------------------------------------------ a call
+-    def _abort(self, out: list) -> None:
++    def _abort(self, out: list, *, invalid: bool = False) -> None:
+         """What the call consumed so far was no call: it is text as it was written."""
++        if invalid:
++            self.invalid_calls += 1
+         if self._call_text:
+             out.append(("content", self._call_text))
+         self._call_text, self.name, self.state = "", "", "text"
+@@ -240,7 +280,7 @@ class NemochonkDialect:
+         return True
+ 
+     def _step_args(self, out: list, final: bool) -> bool:
+-        end = _scan_balanced(self.buf, "{", "}")
++        end = _scan_balanced(self.buf, "{")
+         if end == -2:                                                # not a JSON object
+             stripped = self.buf.lstrip()
+             nxt, tag = _earliest(stripped, (CALLS, THINK, THINK_END))
+@@ -254,7 +294,7 @@ class NemochonkDialect:
+                 return True
+             self._call_text += self.buf[:len(self.buf) - len(stripped)]
+             self.buf = stripped
+-            self._abort(out)                                         # non-JSON after [ARGS]: it is text; whatever follows goes on as text too
++            self._abort(out, invalid=True)                             # non-JSON after [ARGS]: it is text; whatever follows goes on as text too
+             return True
+         if end == -1:
+             if not self.buf.strip():
+@@ -266,23 +306,18 @@ class NemochonkDialect:
+             if len(self.buf) > self.max_args_chars:                  # a JSON object that never closes: not a call
+                 self._call_text += self.buf
+                 self.buf = ""
+-                self._abort(out)
++                self._abort(out, invalid=True)
+                 return False
+-            if final:                                                # the reply ended inside the arguments: text, never run
+-                self._call_text += self.buf
+-                self.buf = ""
+-                self._abort(out)
+-            return False
+-        raw, self.buf = self.buf[:end].strip(), self.buf[end:]
+-        try:
+-            ok = isinstance(json.loads(raw), dict)
+-        except ValueError:
+-            ok = False
+-        if not ok:
++            if not final:
++                return False
++            end = len(self.buf)                                      # the reply ended inside the arguments
++        raw, self.buf = self.buf[:end], self.buf[end:]
++        args = _read_args(raw, self._cut)
++        if args is None:
+             self._call_text += raw
+-            self._abort(out)
++            self._abort(out, invalid=True)
+             return True
+-        self._emit(out, raw)
++        self._emit(out, args)
+         return True
+ 
+     def _emit(self, out: list, args_json: str) -> None:
+@@ -291,7 +326,7 @@ class NemochonkDialect:
+         self.state, self.name, self._call_text = "text", "", ""
+ 
+     def _step_array(self, out: list, final: bool) -> bool:
+-        end = _scan_balanced(self.buf, "[", "]")
++        end = _scan_balanced(self.buf, "[")
+         if end == -2 or (end == -1 and final):
+             self._call_text += self.buf
+             self.buf = ""
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 3cd97f736..1b3ac6eee 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -9443,6 +9443,10 @@ def make_handler(svc: Service):
+                 print(f"[strata] 503: {e}", flush=True)
+                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
+                            else {"error": {"type": "server_error", "message": str(e)}})
++            except nemochonk_dialect.InvalidToolCallError as e:
++                body = responses_error_body(str(e), "server_error", code="invalid_tool_call") \
++                    if path == "/v1/responses" else {"error": {"type": "invalid_tool_call", "code": "invalid_tool_call", "message": str(e)}}
++                self._json(502, body)
+             except ValueError as e:
+                 print(f"[strata] 400 invalid request: {e}", flush=True)
+                 if path == "/v1/responses":
+@@ -9905,6 +9909,8 @@ def make_handler(svc: Service):
+                 self._chat_failed(died_note(e))
+             except QueueWaitExpired as e:
+                 self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
++            except nemochonk_dialect.InvalidToolCallError as e:
++                self._chat_failed(str(e), "invalid_tool_call", "invalid_tool_call")
+             except StructuredOutputError as e:
+                 self._chat_failed(str(e), "structured_output_failed", "structured_output_failed")
+             except ValueError as e:                          # the engine's ERR after the stream started: the
+@@ -10006,6 +10012,8 @@ def make_handler(svc: Service):
+             if not req.get("stream"):
+                 try:
+                     result = responses_api.collect(items)
++                except nemochonk_dialect.InvalidToolCallError as e:
++                    return self._json(502, responses_error_body(str(e), "server_error", code="invalid_tool_call"))
+                 except StructuredOutputError as e:
+                     return self._json(502, responses_error_body(str(e), "server_error",
+                                                                 code="structured_output_failed"))
+@@ -10054,6 +10062,8 @@ def make_handler(svc: Service):
+                 self._responses_failed(asm, str(e), "server_error", send)
+             except QueueWaitExpired as e:
+                 self._responses_failed(asm, str(e), "queue_wait_timeout", send)
++            except nemochonk_dialect.InvalidToolCallError as e:
++                self._responses_failed(asm, str(e), "invalid_tool_call", send)
+             except StructuredOutputError as e:
+                 self._responses_failed(asm, str(e), "structured_output_failed", send)
+             except ValueError as e:                          # the engine's ERR after the stream started
+@@ -10301,6 +10311,8 @@ def make_handler(svc: Service):
+                                                    "message": str(e)}}
+                 self._note(error=err["error"])
+                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
++            except nemochonk_dialect.InvalidToolCallError as e:
++                self._anthropic_failed(str(e), "invalid_tool_call", "invalid_tool_call")
+             except ValueError as e:                          # the engine's ERR after the stream started
+                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
+                 self._note(error=err["error"])
+@@ -10312,8 +10324,11 @@ def make_handler(svc: Service):
+             except Exception:                                # no silent end: the client would take it for a whole answer
+                 self._anthropic_failed(self._stream_crashed(), "api_error")
+ 
+-        def _anthropic_failed(self, message, kind):
+-            err = {"type": "error", "error": {"type": kind, "message": message}}
++        def _anthropic_failed(self, message, kind, code=None):
++            error = {"type": kind, "message": message}
++            if code is not None:
++                error["code"] = code
++            err = {"type": "error", "error": error}
+             self._note(error=err["error"])
+             try:
+                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+diff --git a/terminal/serve/test_nemochonk_dialect.py b/terminal/serve/test_nemochonk_dialect.py
+index a6028b9da..2b1e3dd19 100644
+--- a/terminal/serve/test_nemochonk_dialect.py
++++ b/terminal/serve/test_nemochonk_dialect.py
+@@ -27,15 +27,15 @@ def whole(name, args_json):
+     return D.call_text(name, args_json)
+ 
+ 
+-def chunks(text, size=None, final=True):
++def chunks(text, size=None, final=True, reason=None):
+     d = D.NemochonkDialect()
+     out = []
+     if size is None:
+-        out += d.feed_channels(text, final=final)
++        out += d.feed_channels(text, final=final, reason=reason)
+     else:
+         for i in range(0, len(text), size):
+             out += d.feed_channels(text[i:i + size])
+-        out += d.feed_channels("", final=final)
++        out += d.feed_channels("", final=final, reason=reason)
+     return merge(out)
+ 
+ 
+@@ -111,6 +111,39 @@ class DialectTest(unittest.TestCase):
+         got = chunks("[TOOL_CALLS]f[ARGS]{'a': 1}")
+         self.assertEqual(got, [("content", "[TOOL_CALLS]f[ARGS]{'a': 1}")])
+ 
++    def test_a_list_left_open_at_the_end_of_its_object_is_closed(self):
++        good = '{"op":"init","list":[{"items":["a","b"]}]}'
++        bad = '{"op":"init","list":[{"items":["a","b"}]}'
++        self.assertEqual(json.loads(good)["op"], "init")
++        with self.assertRaises(json.JSONDecodeError):
++            json.loads(bad)
++        text = "[TOOL_CALLS]todo[ARGS]" + bad + '[TOOL_CALLS]read[ARGS]{"path":"x"}'
++        want = [("content", whole("todo", good)), ("content", whole("read", '{"path":"x"}'))]
++        for size in (None, 1, 3, 7):
++            with self.subTest(size=size):
++                self.assertEqual(chunks(text, size, reason="stop"), want)
++
++    def test_an_extra_closer_raises_invalid_tool_call_only_at_natural_stop(self):
++        bad = '[TOOL_CALLS]mcp[ARGS]{"server":"n8n-mcp","args":{"operations":[{"updates":{"jsCode":"return 1;"}}}]}}'
++        with self.assertRaises(json.JSONDecodeError):
++            json.loads(bad.split("[ARGS]", 1)[1])
++        for size in (None, 1, 3, 7):
++            with self.subTest(size=size):
++                with self.assertRaises(D.InvalidToolCallError):
++                    chunks(bad, size, reason="stop")
++
++    def test_an_extra_closer_keeps_the_cut_off_fallback(self):
++        bad = '[TOOL_CALLS]mcp[ARGS]{"server":"n8n-mcp","args":{"operations":[{"updates":{"jsCode":"return 1;"}}}]}}'
++        for reason in ("length", "cancel"):
++            for size in (None, 1, 7):
++                with self.subTest(reason=reason, size=size):
++                    got = chunks(bad, size, reason=reason)
++                    self.assertEqual("".join(t for k, t in got if k == "content"), bad)
++
++    def test_a_literal_marker_outside_a_call_is_not_an_error(self):
++        text = "Documentation uses [TOOL_CALLS] without making a call."
++        self.assertEqual(chunks(text, reason="stop"), [("content", text)])
++
+     def test_the_array_form_the_guide_documents_is_read_too(self):
+         text = '[TOOL_CALLS][{"name": "a", "arguments": {"p": 1}}, {"name": "b", "arguments": "{\\"q\\": 2}"}]'
+         self.assertEqual(chunks(text), [("content", whole("a", '{"p": 1}')), ("content", whole("b", '{"q": 2}'))])
+diff --git a/terminal/serve/test_nemochonk_serve_e2e.py b/terminal/serve/test_nemochonk_serve_e2e.py
+index 7bfcf9d68..2f137da3e 100644
+--- a/terminal/serve/test_nemochonk_serve_e2e.py
++++ b/terminal/serve/test_nemochonk_serve_e2e.py
+@@ -267,6 +267,27 @@ class NemochonkServeE2E(unittest.TestCase):
+             self.assertNotIn("<tool_call>", streamed)
+             self.assertNotIn("[TOOL_CALLS]", streamed)
+ 
++    def test_malformed_tool_call_at_stop_is_an_invalid_tool_call_error(self):
++        bad = '[TOOL_CALLS]mcp[ARGS]{"server":"n8n-mcp","args":{"operations":[{"updates":{"jsCode":"return 1;"}}}]}}'
++        tools = [{"type": "function", "function": {"name": "mcp", "description": "Call MCP",
++                  "parameters": {"type": "object", "properties": {}}}}]
++        body = {"messages": [{"role": "user", "content": "Apply the update"}], "tools": tools}
++        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [bad + EOS] * 2) as h:
++            status, payload = post_error(f"{h.base}/v1/chat/completions", body)
++            self.assertEqual(status, 502)
++            self.assertEqual(payload["error"]["type"], "invalid_tool_call")
++            self.assertEqual(payload["error"]["code"], "invalid_tool_call")
++            self.assertNotIn("[TOOL_CALLS]", json.dumps(payload))
++
++            events = post_sse(f"{h.base}/v1/chat/completions", body)
++            errors = [e["error"] for e in events if "error" in e]
++            self.assertEqual(len(errors), 1)
++            self.assertEqual(errors[0]["type"], "invalid_tool_call")
++            self.assertEqual(errors[0]["code"], "invalid_tool_call")
++            content = "".join(e["choices"][0]["delta"].get("content") or "" for e in events if e.get("choices"))
++            self.assertNotIn("[TOOL_CALLS]", content)
++            self.assertFalse([e for e in events if e.get("choices") and e["choices"][0]["delta"].get("tool_calls")])
++
+     def test_an_explicit_min_p_of_zero_reaches_the_engine(self):
+         """PR #10138 fork #87 (b): the card's min_p 0.005 is the default only for a request that names none; a request's own min_p=0 (no truncation) is sent as min_p=0.0."""
+         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["Hi" + EOS] * 3) as h:
+-- 
+2.56.1
+
