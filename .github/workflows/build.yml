@@ -3,8 +3,15 @@ name: build
 on:
   workflow_dispatch:
     inputs:
+      variants:
+        description: >-
+          Comma-separated variants: plain,looped,q4lite,nemochonk, or all.
+          Required for manual dispatch; main pushes default to all.
+        required: false
+        type: string
       version:
-        description: "Image version (default: next <release>-icedream.N for this variant)"
+        description: >-
+          Image version; required for manual dispatches that push images.
         required: false
       push:
         description: "Push to the registry"
@@ -27,13 +34,69 @@ permissions:
   packages: write
 
 jobs:
+  select:
+    runs-on: ubuntu-26.04
+    outputs:
+      variants: ${{ steps.select.outputs.variants }}
+    steps:
+      - name: Select variants
+        id: select
+        env:
+          REQUESTED_VARIANTS: ${{ inputs.variants }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          PUSH_IMAGE: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          valid = ["plain", "looped", "q4lite", "nemochonk"]
+          event = os.environ["EVENT_NAME"]
+          ref = os.environ["REF_NAME"]
+          requested = os.environ.get("REQUESTED_VARIANTS", "").strip()
+          if not requested:
+              if event == "push" and ref == "main":
+                  requested = "all"
+              else:
+                  sys.exit("variants is required for manual dispatch; use comma-separated names or all")
+
+          if (
+              event == "workflow_dispatch"
+              and os.environ["PUSH_IMAGE"] == "true"
+              and not os.environ.get("REQUESTED_VERSION", "").strip()
+          ):
+              sys.exit("version is required for a manual dispatch that pushes images")
+
+          if requested == "all":
+              selected = valid
+          else:
+              parts = [part.strip() for part in requested.split(",")]
+              if "all" in parts:
+                  sys.exit("all cannot be combined with named variants")
+              if any(not part for part in parts):
+                  sys.exit("variants contains an empty name")
+              if len(set(parts)) != len(parts):
+                  sys.exit("variants contains a duplicate")
+              unknown = [part for part in parts if part not in valid]
+              if unknown:
+                  sys.exit("unknown variants: " + ", ".join(unknown) + "; choose from " + ", ".join(valid))
+              selected = parts
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write("variants=" + json.dumps(selected, separators=(",", ":")) + "\n")
+          PY
+
   build:
+    needs: select
     runs-on: ubuntu-26.04
     timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
-        variant: [plain, looped, q4lite, nemochonk]
+        variant: ${{ fromJSON(needs.select.outputs.variants) }}
     steps:
       - uses: actions/checkout@v7.0.1
 
