@@ -25,7 +25,7 @@ case "$VARIANT" in
                 fi
                 . ./nemochonk.env
                 PATCH_DIR=patches/nemochonk
-                PATCH_FROM=1; PATCHES=4; INKLING=0; LOOP=0; DOCKERFILE=Dockerfile.nemochonk-hip; SUFFIX=-nemochonk-hip-gfx1100
+                PATCH_FROM=1; PATCHES=5; INKLING=0; LOOP=0; DOCKERFILE=Dockerfile.nemochonk-hip; SUFFIX=-nemochonk-hip-gfx1100
                 VARIANT_REPO=$NEMOCHONK_REPO; VARIANT_SHA=$NEMOCHONK_SHA ;;
   *) echo "unknown variant '$VARIANT' (plain | looped | q4lite | nemochonk)" >&2; exit 2 ;;
 esac

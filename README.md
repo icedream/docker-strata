@@ -31,9 +31,9 @@ dropped. Generate new patches with `git format-patch` from the fork branch.
 | `plain` | 1 to 2 | built | `-hip-gfx1100` |
 | `looped` | 1 to 3 | built | `-looped-hip-gfx1100` |
 | `q4lite` | 1 to 10 | not built | `-q4lite-hip-gfx1100` |
-| `nemochonk` | 1 to 4 in `patches/nemochonk/` | not built | `-nemochonk-hip-gfx1100` |
+| `nemochonk` | 1 to 5 in `patches/nemochonk/` | not built | `-nemochonk-hip-gfx1100` |
 
-`nemochonk` builds the standalone engine from `nemochonk.env` and applies patches 1 to 4. The main
+`nemochonk` builds the standalone engine from `nemochonk.env` and applies patches 1 to 5. The main
 engine's `STRATA_BUILD_NEMOCHONK` requires native CUDA, so AMD uses the standalone project
 ([engine PR #10138][pr10138]). GPU arbitration stays in the pool's `wait-for-vram` helper, not in
 these patches.
@@ -61,6 +61,7 @@ these patches.
 | [0002](patches/nemochonk/0002-nemochonk-prefix-cache-opt-in.patch) | Make prompt-prefix reuse opt-in | Site-specific |
 | [0003](patches/nemochonk/0003-nemochonk-hip-mmproj-fast.patch) | Fast Pixtral mmproj path on HIP | Site-specific |
 | [0004](patches/nemochonk/0004-nemochonk-hip-fp8-guard.patch) | Exclude FP8 LT GEMM from HIP builds | Site-specific |
+| [0005](patches/nemochonk/0005-nemochonk-tool-json-errors.patch) | Repair missing list closers; report other malformed calls at stop | [PR #11230][pr11230] plus site-specific error handling |
 
 Patch numbers link to the full rationale and adaptation history. `Site-specific` means the patch has
 no `Upstream-PR` trailer. Looping, the tool-loop guard, and LoRA kernels are inert unless enabled by
@@ -71,6 +72,7 @@ their build flag, run setting, or adapter.
 [pr7673]: https://github.com/Niko1221/Strata/pull/7673
 [pr8430]: https://github.com/Niko1221/Strata/pull/8430
 [pr10138]: https://github.com/Niko1221/Strata/pull/10138
+[pr11230]: https://github.com/Niko1221/Strata/pull/11230
 
 ## Building
 
