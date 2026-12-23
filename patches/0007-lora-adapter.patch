@@ -28,9 +28,9 @@ Upstream-PR: https://github.com/Niko1221/Strata/pull/3267
  engine/src/program/generate.cpp               | 289 +++++++--
  engine/sycl/src/program/generate.cpp          |   4 +-
  terminal/serve/server.py                      |   9 +-
- terminal/serve/server_parts/http_api.py       |  24 +-
+ terminal/serve/server_parts/http_api.py            |  11 +-
  terminal/serve/test_server.py                 |   6 +
- 19 files changed, 1794 insertions(+), 153 deletions(-)
+ 19 files changed, 1794 insertions(+), 140 deletions(-)
  create mode 100644 engine/include/strata/kernels/lora.hpp
  create mode 100644 engine/src/kernels/cuda/lora.cu
  create mode 100644 engine/src/kernels/lora_parity.cpp
@@ -2875,32 +2875,19 @@ index 8a99831f7..b2306c19e 100644
                                  "gen": getattr(self.engine, "gen", None),       # #4636: the engine process this record is from
                                  "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
 diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
-index 7369929a8..71f203fd8 100644
+index 7369929a8..74806c4d8 100644
 --- a/terminal/serve/server_parts/http_api.py
 +++ b/terminal/serve/server_parts/http_api.py
-@@ -330,20 +330,7 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
+@@ -330,7 +330,7 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
  
  
  SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
 -               "preserve_thinking", "preserve_reasoning", "experimental_speed_projection")
--
--
--def shared_preserve(shared: dict) -> bool | None:
--    """The preserve-reasoning default in the shared Chat settings, or None when they say nothing about it.
--
--    `preserve_reasoning` wins over `preserve_thinking` (Qwen's), the same order the fixed Qwen
--    templates use.  Read by `Service.with_shared`, which fills it into a request that does not name one itself."""
--    if not isinstance(shared, dict):
--        return None
--    for key in ("preserve_reasoning", "preserve_thinking"):
--        if key in shared:
--            return bool(shared[key])
--    return None
 +               "preserve_thinking", "preserve_reasoning", "experimental_speed_projection", "lora")
  
  
- def load_shared_settings(path, warn=print, *, hy4: bool = False, muse: bool = False) -> dict:
-@@ -426,9 +413,9 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
+ def shared_preserve(shared: dict) -> bool | None:
+@@ -426,9 +426,9 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
              # not send the kwarg themselves; a request's own value wins (with_shared only fills a gap).
              if not isinstance(value, bool):
                  raise ValueError(f"{key}: true or false")
@@ -2912,7 +2899,7 @@ index 7369929a8..71f203fd8 100644
          else:
              raise ValueError(f"unknown setting {key!r}")
          out[key] = float(value) if key in ("temperature", "top_p") else value
-@@ -604,6 +591,11 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
+@@ -604,6 +604,11 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                  raise SystemExit(f"[strata] config sampling.experimental_speed_projection={value!r}: expected true or "
                                   "false (the default for requests that leave it out, when the engine has the vector)")
              out[key] = value
