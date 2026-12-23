@@ -1,4 +1,4 @@
-From 3d27e55809f4a67f3058463a13172f7cd5725150 Mon Sep 17 00:00:00 2001
+From fd55c4bac2a3e697e34e54105064af1c16c2ee33 Mon Sep 17 00:00:00 2001
 From: icedream <icedream@icedream.tech>
 Date: Sat, 5 Dec 2026 12:06:06 +0100
 Subject: [PATCH 05/10] serve: the #963 tool-loop guard, ported to 0.2.27
@@ -16,10 +16,10 @@ Upstream-PR: https://github.com/Niko1221/Strata/pull/963
  1 file changed, 89 insertions(+)
 
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index 3cd97f736..de77b0daa 100644
+index 8a9442585..0709b2a8e 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -589,6 +589,78 @@ class ReadyDeadline:
+@@ -592,6 +592,78 @@ class ReadyDeadline:
  PEER_STALL_S = _timeout_env("STRATA_PEER_STALL_S", 120.0)
  
  
@@ -98,7 +98,7 @@ index 3cd97f736..de77b0daa 100644
  # ------------------------------------------------------------------------------------------------ engines
  
  
-@@ -9810,6 +9882,13 @@ def make_handler(svc: Service):
+@@ -9937,6 +10009,13 @@ def make_handler(svc: Service):
              messages, tools, kw = openai_to_messages(req)
              require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
              self._no_local_images(messages)
@@ -112,7 +112,7 @@ index 3cd97f736..de77b0daa 100644
              if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                  tools = None
              force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
-@@ -10241,6 +10320,13 @@ def make_handler(svc: Service):
+@@ -10368,6 +10447,13 @@ def make_handler(svc: Service):
              req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored on this route
              messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
              self._no_local_images(messages)
@@ -126,7 +126,7 @@ index 3cd97f736..de77b0daa 100644
              callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
              if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                  tools = callable_tools = None
-@@ -11567,6 +11653,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -11729,6 +11815,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
          if budget:
              print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                    flush=True)
