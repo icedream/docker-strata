@@ -1,4 +1,4 @@
-From 0480ba5b15970133bb2e0ef631ba55e404fa5008 Mon Sep 17 00:00:00 2001
+From 81819bc5c841749ef8bdb4a5f09899e1ea8aba54 Mon Sep 17 00:00:00 2001
 From: moro-mugi <251389679+moro-mugi@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 15:50:59 +0000
 Subject: [PATCH 06/10] kernels/hip: enable dequant_wide, vectorize packed

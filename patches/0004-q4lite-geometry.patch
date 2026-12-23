@@ -1,4 +1,4 @@
-From 57b63500eb5a714cd4f154ebf6ed0d7083de102e Mon Sep 17 00:00:00 2001
+From 8624ba26f38c370e0c41c5386b12003b6ad8310e Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Fri, 4 Dec 2026 22:25:15 +0100
 Subject: [PATCH 04/10] build(hip): compile the q4_lite geometry for the Qwen4

@@ -1,4 +1,4 @@
-From 7dbd5debc99b8ee081729f9e7d9270e31bbc9ab8 Mon Sep 17 00:00:00 2001
+From 42d2cb0600c604c6680aabf78940f5c36d733685 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Wed, 16 Dec 2026 22:55:00 +0100
 Subject: [PATCH 10/10] serve: list the loaded adapters on /v1/models

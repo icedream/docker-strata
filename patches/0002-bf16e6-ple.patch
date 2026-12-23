@@ -1,4 +1,4 @@
-From bc1fff6ccc78c8ad7c0bf579f375460d8a9f908c Mon Sep 17 00:00:00 2001
+From 6f05950bcaa171188db6b05e9c3712c970308ace Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Fri, 11 Dec 2026 07:33:54 +0100
 Subject: [PATCH 02/10] feat(ple): read a lossless BF16 table with a 6-bit
@@ -19,7 +19,7 @@ BF16-E6 keeps sign and mantissa as one byte a value and the exponent as a 6-bit 
  create mode 100644 terminal/tools/ple_bf16_pack.py
 
 diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
-index 8e8f281bb..ad9b74df4 100644
+index c47c1172d..76c7d2637 100644
 --- a/engine/CMakeLists.txt
 +++ b/engine/CMakeLists.txt
 @@ -1236,6 +1236,9 @@ if(STRATA_NATIVE_EXPERTS)

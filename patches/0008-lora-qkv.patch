@@ -1,4 +1,4 @@
-From d4b78b5a6263aceb2f0a7167b24ada018313a440 Mon Sep 17 00:00:00 2001
+From 59c04f89f692b80e80af75306a2baa69154d4383 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Wed, 9 Dec 2026 16:55:25 +0100
 Subject: [PATCH 08/10] lora: apply adapters to the QSA q/k/v projections
