@@ -1,4 +1,4 @@
-From 2a5c042630c0534ea365794aaaa775e28b36cc40 Mon Sep 17 00:00:00 2001
+From 98d184b26a927283847eea442069f6d61aa389d9 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Tue, 15 Dec 2026 09:58:17 +0100
 Subject: [PATCH 10/11] lora: select adapters per request over a fixed union of

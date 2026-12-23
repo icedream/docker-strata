@@ -1,4 +1,4 @@
-From 439daf43982a1d4186893a18adedb304b0789168 Mon Sep 17 00:00:00 2001
+From 1a525f1b31895b555135ef4de85951549f0c5127 Mon Sep 17 00:00:00 2001
 From: moro-mugi <251389679+moro-mugi@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 16:55:18 +0100
 Subject: [PATCH 08/11] lora: load llama.cpp adapter GGUFs and switch them per

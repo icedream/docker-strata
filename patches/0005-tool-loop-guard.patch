@@ -1,4 +1,4 @@
-From dd4bba78b7bf1d963d77b7014f631f4a8846675d Mon Sep 17 00:00:00 2001
+From 5e4e91ad2657c1bc19205b67b89e93a4aa894215 Mon Sep 17 00:00:00 2001
 From: icedream <icedream@icedream.tech>
 Date: Sat, 5 Dec 2026 12:06:06 +0100
 Subject: [PATCH 05/11] serve: the #963 tool-loop guard, ported to 0.2.27

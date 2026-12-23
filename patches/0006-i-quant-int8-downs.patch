@@ -1,4 +1,4 @@
-From 86fb3af73a1fedef3880ae8f49fd15bb233667c0 Mon Sep 17 00:00:00 2001
+From 341c82c19531f7d9de1a804a0585de08ad6e1190 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Wed, 9 Dec 2026 01:27:58 +0100
 Subject: [PATCH 06/11] build(hip): int8 prompt kernels for i-quant downs
