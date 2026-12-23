@@ -1,7 +1,7 @@
-From 9cfe18a8a169d26081278a58272e591fbf099cd2 Mon Sep 17 00:00:00 2001
+From 315f6e2cd9ce5047b5bea15979b7d9c5b9055196 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Fri, 4 Dec 2026 22:08:25 +0100
-Subject: [PATCH 01/11] build(hip): carry the site's HIP image recipe onto
+Subject: [PATCH 01/10] build(hip): carry the site's HIP image recipe onto
  v0.2.27
 
 Dockerfile.hip and docker-entrypoint-serve.sh are ours (upstream ships no container recipe), carried
@@ -287,5 +287,6 @@ index 000000000..51fe19982
 +echo "Starting terminal/serve/server.py: config $CONFIG, ${HOST}:${PORT}"
 +exec .venv/bin/python terminal/serve/server.py --engine strata --config "$CONFIG" \
 +     --host "$HOST" --port "$PORT" "$@"
---
+-- 
 2.56.1
+

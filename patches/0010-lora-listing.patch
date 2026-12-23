@@ -1,7 +1,7 @@
-From 22c0e2de9e0d6e100a62de071671b0062f2e4624 Mon Sep 17 00:00:00 2001
+From ac42e81a49221cbfb2ecb02d1181947033af18fb Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Wed, 16 Dec 2026 22:55:00 +0100
-Subject: [PATCH 11/11] serve: list the loaded adapters on /v1/models
+Subject: [PATCH 10/10] serve: list the loaded adapters on /v1/models
 
 A client that offers adapters per session needs the tags the engine was launched with, and the
 default a request that names none runs under. Both are in the run config already (`--lora` /
@@ -17,10 +17,10 @@ Inert for an engine launched without an adapter: no block is published.
  3 files changed, 82 insertions(+), 1 deletion(-)
 
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index 9af450039..39868c63f 100644
+index fa22d18a9..2f083c6b9 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -319,6 +319,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file
+@@ -322,6 +322,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file
      matched_key,
      lift_reasoning_effort_arg,
      linux_desktop,
@@ -28,15 +28,15 @@ index 9af450039..39868c63f 100644
      load_shared_settings,
      model_card_sampling,
      open_server_warning,
-@@ -4782,6 +4783,7 @@ class Service:
-         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
+@@ -5160,6 +5161,7 @@ class Service:
+         self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
          self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
          self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
 +        self.lora_meta: dict = {}                     # the adapters the engine was launched with (--lora), for /v1/models
          self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
+         self.any_model: bool = os.environ.get("STRATA_ANY_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
          self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
-         try:                                          # Inkling: one default thinking budget for every level (STRATA_INKLING_THINKING_BUDGET, tokens, 0 = none); None: by level
-@@ -8550,6 +8552,8 @@ def make_handler(svc: Service):
+@@ -9332,6 +9334,8 @@ def make_handler(svc: Service):
                      if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
                          model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
                          loaded = True
@@ -45,7 +45,7 @@ index 9af450039..39868c63f 100644
                      if svc.aliases:                       # #297: the aliases, and each one listed under its own id
                          model["aliases"] = list(svc.aliases)
                      data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases)]
-@@ -10562,6 +10566,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -11463,6 +11467,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                    sampling_defaults=sampling_defaults,
                    fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
      svc.launch_attestation = launch_attestation
@@ -54,10 +54,10 @@ index 9af450039..39868c63f 100644
          svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
      svc.offline = a.offline
 diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
-index 5dfac51f1..a619e4106 100644
+index a3989ae18..5f69567e7 100644
 --- a/terminal/serve/server_parts/http_api.py
 +++ b/terminal/serve/server_parts/http_api.py
-@@ -751,6 +751,36 @@ def default_model_name(cfg: dict) -> str:
+@@ -757,6 +757,36 @@ def default_model_name(cfg: dict) -> str:
      return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
  
  
@@ -95,7 +95,7 @@ index 5dfac51f1..a619e4106 100644
      """The picture reader (vision "exe", "cpu_exe") is written into the run config as an absolute path inside the engine package's folder,
      and that folder is named after the engine version: after an engine update, or in a container made for another card, the path is gone
 diff --git a/terminal/serve/test_server.py b/terminal/serve/test_server.py
-index 5c99fc7e7..6eacc79a2 100644
+index f4ccaaaea..091cd70ad 100644
 --- a/terminal/serve/test_server.py
 +++ b/terminal/serve/test_server.py
 @@ -24,7 +24,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -108,7 +108,7 @@ index 5c99fc7e7..6eacc79a2 100644
                            prompt_tokens_seen,
                            request_stats, request_timings, serve, start_failure_hint)
  from types import SimpleNamespace  # noqa: E402
-@@ -4323,6 +4324,18 @@ class WebApp(unittest.TestCase):
+@@ -4725,6 +4726,18 @@ class WebApp(unittest.TestCase):
              else:
                  del engine.batch
  
@@ -127,7 +127,7 @@ index 5c99fc7e7..6eacc79a2 100644
      def test_discovery_needs_the_api_key(self):
          self.svc.api_key = "secret"
          try:
-@@ -4377,6 +4390,39 @@ class WebApp(unittest.TestCase):
+@@ -4779,6 +4792,39 @@ class WebApp(unittest.TestCase):
              self.svc.api_key = ""
  
  
@@ -167,5 +167,6 @@ index 5c99fc7e7..6eacc79a2 100644
  class ClockedEngine(MockEngine):
      """The mock engine with StrataEngine's clock: `last` as the engine's DONE line gives it, the conversation cache
      holding the first REUSED tokens of every prompt."""
---
+-- 
 2.56.1
+
