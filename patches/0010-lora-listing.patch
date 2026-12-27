@@ -1,4 +1,4 @@
-From 1df31b94d575c0a0ff1b2af0b87629b99238c2c0 Mon Sep 17 00:00:00 2001
+From 7a040d26bc9e2b237cb264e5afe3ce5bc5a702f8 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Wed, 16 Dec 2026 22:55:00 +0100
 Subject: [PATCH 10/10] serve: list the loaded adapters on /v1/models
@@ -17,10 +17,10 @@ Inert for an engine launched without an adapter: no block is published.
  3 files changed, 82 insertions(+), 1 deletion(-)
 
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index cba68ca80..bb8f09ddc 100644
+index 1cbf781de..75b9fd35c 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -322,6 +322,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file
+@@ -330,6 +330,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file
      matched_key,
      lift_reasoning_effort_arg,
      linux_desktop,
@@ -28,15 +28,15 @@ index cba68ca80..bb8f09ddc 100644
      load_shared_settings,
      model_card_sampling,
      open_server_warning,
-@@ -5298,6 +5299,7 @@ class Service:
+@@ -5643,6 +5644,7 @@ class Service:
          self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
          self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
          self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
 +        self.lora_meta: dict = {}                     # the adapters the engine was launched with (--lora), for /v1/models
          self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
          self.any_model: bool = os.environ.get("STRATA_ANY_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
-         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
-@@ -9542,6 +9544,8 @@ def make_handler(svc: Service):
+         self.opencc = None                            # opt-in OpenCC output filter converter (--opencc / config "opencc" / $STRATA_OPENCC / opencc.txt)
+@@ -10011,6 +10013,8 @@ def make_handler(svc: Service):
                      if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
                          model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
                          loaded = True
@@ -45,7 +45,7 @@ index cba68ca80..bb8f09ddc 100644
                      if svc.aliases:                       # #297: the aliases, and each one listed under its own id
                          model["aliases"] = list(svc.aliases)
                      data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases)]
-@@ -11741,6 +11745,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -12390,6 +12394,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                    sampling_defaults=sampling_defaults,
                    fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
      svc.launch_attestation = launch_attestation
@@ -54,10 +54,10 @@ index cba68ca80..bb8f09ddc 100644
          svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
      svc.offline = a.offline
 diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
-index efd657b5e..fba95f2f5 100644
+index 34efb0947..c1d782486 100644
 --- a/terminal/serve/server_parts/http_api.py
 +++ b/terminal/serve/server_parts/http_api.py
-@@ -768,6 +768,36 @@ def default_model_name(cfg: dict) -> str:
+@@ -785,6 +785,36 @@ def default_model_name(cfg: dict) -> str:
      return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
  
  
@@ -95,20 +95,20 @@ index efd657b5e..fba95f2f5 100644
      """The picture reader (vision "exe", "cpu_exe") is written into the run config as an absolute path inside the engine package's folder,
      and that folder is named after the engine version: after an engine update, or in a container made for another card, the path is gone
 diff --git a/terminal/serve/test_server.py b/terminal/serve/test_server.py
-index f4ccaaaea..091cd70ad 100644
+index 43374876f..9d60939a0 100644
 --- a/terminal/serve/test_server.py
 +++ b/terminal/serve/test_server.py
 @@ -24,7 +24,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
  from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
  from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
                            PP_DONE_TAIL, Service,
--                          StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
+-                          StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_value, max_tokens_from_config, prompt_progress,
 +                          StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_value, lora_metadata_from_config,
-+                          prompt_progress,
++                          max_tokens_from_config, prompt_progress,
                            prompt_tokens_seen,
                            request_stats, request_timings, serve, start_failure_hint)
  from types import SimpleNamespace  # noqa: E402
-@@ -4725,6 +4726,18 @@ class WebApp(unittest.TestCase):
+@@ -5142,6 +5143,18 @@ class WebApp(unittest.TestCase):
              else:
                  del engine.batch
  
@@ -127,7 +127,7 @@ index f4ccaaaea..091cd70ad 100644
      def test_discovery_needs_the_api_key(self):
          self.svc.api_key = "secret"
          try:
-@@ -4779,6 +4792,39 @@ class WebApp(unittest.TestCase):
+@@ -5196,6 +5209,39 @@ class WebApp(unittest.TestCase):
              self.svc.api_key = ""
  
  
