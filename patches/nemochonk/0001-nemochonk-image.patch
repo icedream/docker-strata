@@ -1,22 +1,22 @@
-From 38f5502cadf11e68350c67ea52ee5e8dcab067bc Mon Sep 17 00:00:00 2001
+From c1e2298488a21c52fca1aaa785789246c557534c Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
-Date: Mon, 28 Dec 2026 17:13:28 +0100
+Date: Mon, 28 Dec 2026 20:25:34 +0100
 Subject: [PATCH 1/4] build(hip): add the NemoChonk image recipe
 
 Build the standalone HIP project because the main engine refuses HIP. Carry the
-terminal server and check the HIP compiler, hipBLAS, CMake config, and runtime
-header before compilation.
+terminal server, check the HIP compiler, hipBLAS, CMake config, and runtime
+header, and make the copied files readable by the unprivileged pod user.
 ---
- Dockerfile.nemochonk-hip | 69 ++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 69 insertions(+)
+ Dockerfile.nemochonk-hip | 70 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 70 insertions(+)
  create mode 100644 Dockerfile.nemochonk-hip
 
 diff --git a/Dockerfile.nemochonk-hip b/Dockerfile.nemochonk-hip
 new file mode 100644
-index 000000000..1a3d76d28
+index 000000000..46a391be4
 --- /dev/null
 +++ b/Dockerfile.nemochonk-hip
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,70 @@
 +# syntax=docker/dockerfile:1
 +#
 +# NemoChonk on AMD Radeon: the standalone `strata-nemochonk` engine, plus the Strata
@@ -79,6 +79,7 @@ index 000000000..1a3d76d28
 +# Strata's server layer: nemochonk_kind.py detects the engine by its exe name and speaks --serve.
 +RUN mkdir -p /opt/strata \
 + && cp -r /opt/strata-src/terminal /opt/strata/terminal
++RUN chmod -R a+rX /opt/strata
 +ENV PYTHONPATH=/opt/strata/terminal
 +# ROCm's runtime libraries live outside the loader's default path in this base.
 +ENV LD_LIBRARY_PATH=/opt/rocm/lib
