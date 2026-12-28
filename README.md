@@ -57,7 +57,7 @@ these patches.
 
 | Patch | Purpose | Source |
 | --- | --- | --- |
-| [0001](patches/nemochonk/0001-nemochonk-image.patch) | NemoChonk HIP image recipe | Site-specific |
+| [0001](patches/nemochonk/0001-nemochonk-image.patch) | NemoChonk HIP image recipe and dependency guard | Site-specific |
 | [0002](patches/nemochonk/0002-nemochonk-prefix-cache-opt-in.patch) | Make prompt-prefix reuse opt-in | Site-specific |
 | [0003](patches/nemochonk/0003-nemochonk-hip-mmproj-fast.patch) | Fast Pixtral mmproj path on HIP | Site-specific |
 | [0004](patches/nemochonk/0004-nemochonk-hip-fp8-guard.patch) | Exclude FP8 LT GEMM from HIP builds | Site-specific |

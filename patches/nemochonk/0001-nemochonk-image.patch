@@ -1,23 +1,22 @@
-From 7ee66e44818c3143721265c9fe7588dca7f0595d Mon Sep 17 00:00:00 2001
+From 38f5502cadf11e68350c67ea52ee5e8dcab067bc Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
-Date: Sat, 19 Dec 2026 03:54:29 +0100
+Date: Mon, 28 Dec 2026 17:13:28 +0100
 Subject: [PATCH 1/4] build(hip): add the NemoChonk image recipe
 
-The main engine's STRATA_BUILD_NEMOCHONK requires native CUDA and refuses HIP, so on this site the
-model runs from engine/src/nemochonk's own CMake project. This recipe builds that project with
-NEMOCHONK_HIP for the card's gfx target and carries the terminal/serve tree that drives it over
---serve as well as the engine's own HTTP server.
+Build the standalone HIP project because the main engine refuses HIP. Carry the
+terminal server and check the HIP compiler, hipBLAS, CMake config, and runtime
+header before compilation.
 ---
- Dockerfile.nemochonk-hip | 60 ++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 60 insertions(+)
+ Dockerfile.nemochonk-hip | 69 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 69 insertions(+)
  create mode 100644 Dockerfile.nemochonk-hip
 
 diff --git a/Dockerfile.nemochonk-hip b/Dockerfile.nemochonk-hip
 new file mode 100644
-index 000000000..611ba85d9
+index 000000000..1a3d76d28
 --- /dev/null
 +++ b/Dockerfile.nemochonk-hip
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,69 @@
 +# syntax=docker/dockerfile:1
 +#
 +# NemoChonk on AMD Radeon: the standalone `strata-nemochonk` engine, plus the Strata
@@ -57,6 +56,15 @@ index 000000000..611ba85d9
 +# The whole tree, because the CMake project reads engine/CMakeLists.txt for its version and
 +# src/quant for the S*_K codecs it reuses.
 +COPY . /opt/strata-src
++
++# Fail before compilation if the base lacks the HIP compiler, hipBLAS, or the
++# HIP CMake and runtime files used by this standalone build.
++RUN set -e; \
++    fail() { echo "ERROR: $1" >&2; exit 1; }; \
++    test -x /opt/rocm/bin/hipcc || fail "/opt/rocm/bin/hipcc is missing from the base image"; \
++    ls /opt/rocm/lib/libhipblas.so* >/dev/null 2>&1 || fail "/opt/rocm/lib/libhipblas.so* is missing from the base image"; \
++    test -f /opt/rocm/lib/cmake/hip-lang/hip-lang-config.cmake || fail "/opt/rocm/lib/cmake/hip-lang/hip-lang-config.cmake is missing from the base image"; \
++    test -f /opt/rocm/include/hip/hip_runtime.h || fail "/opt/rocm/include/hip/hip_runtime.h is missing from the base image"
 +
 +RUN cmake -S engine/src/nemochonk -B build-nemochonk -G Ninja \
 +      -DCMAKE_BUILD_TYPE=Release \
