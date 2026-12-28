@@ -47,6 +47,8 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
+      - name: Test GHCR tag pagination
+        run: python3 -m unittest discover -s tests -v
       - name: Select variants
         id: select
         env:
@@ -221,10 +223,10 @@ jobs:
           repo=$REGISTRY
           release=${UPSTREAM_RELEASE#v}
           host=${repo%%/*}; path=${repo#*/}
-          tok=$(curl -sS "https://$host/token?scope=repository:$path:pull" | jq -r .token)
-          tags=$(curl -sS -H "Authorization: Bearer $tok" "https://$host/v2/$path/tags/list" | jq -r '.tags[]?')
+          tags_file=$(mktemp)
           selected_file=$(mktemp)
-          trap 'rm -f "$selected_file"' EXIT
+          trap 'rm -f "$selected_file" "$tags_file"' EXIT
+          python3 ./scripts/ghcr_tags.py "$host" "$path" > "$tags_file"
           python3 - "$selected_file" <<'PY'
           import json
           import os
@@ -241,8 +243,7 @@ jobs:
             suffix=$( ./build.sh suffix "$variant" )
             v=$REQUESTED_VERSION
             if [ -z "$v" ]; then
-              max=$(printf '%s\n' "$tags" \
-                    | sed -n "s/^${release}-icedream\.\([0-9]\+\)${suffix}\$/\1/p" \
+              max=$(sed -n "s/^${release}-icedream\.\([0-9]\+\)${suffix}\$/\1/p" "$tags_file" \
                     | sort -n | tail -1)
               v="${release}-icedream.$(( ${max:-0} + 1 ))"
             fi
